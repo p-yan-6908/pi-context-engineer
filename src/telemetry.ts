@@ -12,7 +12,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { constants as osConstants } from "node:os";
 
@@ -315,7 +315,7 @@ export class ContextTelemetry {
       bucket.mainTokensPrevented += event.mainTokensPrevented;
       bucket.mainTokensInjected += event.mainTokensInjected;
       bucket.storeTokensWritten += event.storeTokensWritten;
-      if (!largest || event.mainTokensPrevented > largest.mainTokensPrevented) largest = event;
+      if (event.mainTokensPrevented > 0 && (!largest || event.mainTokensPrevented > largest.mainTokensPrevented)) largest = event;
     }
 
     // ctx_* helpers carry the handle they were given, not a new boundary offload.
@@ -443,12 +443,18 @@ export class ContextTelemetry {
   }
 
   private trimIfNeeded(path: string): void {
+    let temporary: string | undefined;
     try {
+      if (statSync(path).size < 2_000_000) return;
       const raw = readFileSync(path, "utf8");
-      if (raw.length < 2_000_000) return;
       const lines = raw.split("\n").filter(Boolean).slice(-this.maxEvents);
-      writeFileSync(path, lines.length > 0 ? lines.join("\n") + "\n" : "", "utf8");
+      temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+      writeFileSync(temporary, lines.length > 0 ? lines.join("\n") + "\n" : "", { encoding: "utf8", mode: 0o600 });
+      renameSync(temporary, path);
     } catch {
+      if (temporary) {
+        try { unlinkSync(temporary); } catch { /* best effort cleanup */ }
+      }
       // Best effort only.
     }
   }

@@ -266,7 +266,7 @@ function fabricSectionPreview(data: string, limit: number): string | undefined {
   return fitUtf8(text, limit);
 }
 
-interface OutlineRow { line: string; offset: number }
+interface OutlineRow { line: string; offset: number; byteLength: number }
 
 interface OutlinePart {
   label: string;
@@ -301,8 +301,9 @@ function outlineParts(data: string, totalBytes: number, contentType: PreviewCont
   const rows: OutlineRow[] = [];
   let offset = 0;
   for (const line of scanned.split("\n")) {
-    rows.push({ line: line.endsWith("\r") ? line.slice(0, -1) : line, offset });
-    offset += Buffer.byteLength(line, "utf8") + 1;
+    const byteLength = Buffer.byteLength(line, "utf8") + 1;
+    rows.push({ line: line.endsWith("\r") ? line.slice(0, -1) : line, offset, byteLength });
+    offset += byteLength;
   }
   const filled = rows.filter((row) => row.line.trim()).length;
   const parts: OutlinePart[] = [];
@@ -332,7 +333,7 @@ function outlineParts(data: string, totalBytes: number, contentType: PreviewCont
       label: rows[index].line.trim(),
       offset: rows[index].offset,
       end: totalBytes,
-      headerBytes: Buffer.byteLength(rows[index].line, "utf8") + 1,
+      headerBytes: rows[index].byteLength,
       rows: rows.slice(index + 1, headers[i + 1] ?? rows.length),
     }));
   }
@@ -356,7 +357,7 @@ function outlinePreview(data: string, limit: number, contentType: PreviewContent
       if (rows.length >= MAX_HEAD_LINES) break;
       if (!row.line.trim()) continue;
       const text = clipLine(row.line);
-      rows.push({ text, end: text === row.line ? row.offset + Buffer.byteLength(row.line, "utf8") + 1 : row.offset });
+      rows.push({ text, end: text === row.line ? row.offset + row.byteLength : row.offset });
       if (text !== row.line) break;
     }
     return rows;
@@ -394,7 +395,7 @@ function headTailPreview(data: string, limit: number, contentType: PreviewConten
   const available = Math.max(0, limit - Buffer.byteLength(describe(totalBytes, totalBytes) + "\n" + marker(totalBytes, totalBytes), "utf8"));
   // Cut at line ends when one is near, so a range read resumes at a line start.
   let headEnd = Math.floor(available * 0.62);
-  const lastBreak = buffer.lastIndexOf(0x0a, headEnd - 1);
+  const lastBreak = headEnd > 0 ? buffer.lastIndexOf(0x0a, headEnd - 1) : -1;
   if (lastBreak >= 0 && lastBreak + 1 >= headEnd * 0.7) headEnd = lastBreak + 1;
   else while (headEnd > 0 && isContinuationByte(buffer[headEnd])) headEnd--;
   const tailBudget = Math.max(0, available - headEnd);

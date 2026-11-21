@@ -4,15 +4,15 @@
 
 A [Pi](https://github.com/badlogic/pi-mono) extension that keeps large tool results out of the model's context. When a result reaching the model is over 16 KB, Context Engineer (CE) stores the full text in a local store and shows the model a short preview and a handle instead. `ctx_read` reads any part of it back on demand.
 
-It works with ordinary Pi tools and with [Pi Fabric](https://github.com/monotykamary/pi-fabric)'s `fabric_exec`, and leaves a result alone when it fits the output budget its own call set: `fabric_exec`'s `maxOutputTokens`, or [Pi Fovea](https://github.com/monotykamary/pi-fovea)'s `maxTokens`.
+It works with ordinary Pi tools, Pi's built-in `codemode`, and [Pi Fabric](https://github.com/monotykamary/pi-fabric)'s `fabric_exec`, and leaves a result alone when it fits the output budget its own call set: `fabric_exec`'s `maxOutputTokens`, `codemode`'s `// @options: {"max_output_tokens": ...}`, or [Pi Fovea](https://github.com/monotykamary/pi-fovea)'s `maxTokens`.
 
 ## What it does
 
 - **Offloads large results.** CE measures the sum of a result's text blocks. Over the threshold, the exact text is stored and replaced by a notice with copyable `ctx_read` calls and a preview that works as an index: JSON keys and short fields; each Fabric section with its first lines; an outline of headed output (file separators, markdown headings, `--- name ---` markers, grep output by file) with each part's byte offset; or the first and last lines with the byte ranges they cover. The suggested range read starts where the preview stops. Images keep their positions. A replacement must save at least `minimumSavingsBytes` (256 by default); otherwise, or if the store fails, the original stays visible. Notices offer one payload-specific read; repeated handles omit their preview.
-- **Honors a budget the call set.** A result that fits its call's own `maxOutputTokens` (Fabric) or `maxTokens` (Fovea) is what the caller asked to see, so it stays inline; offloading it would only force a read back. A result Fabric truncated did not fit and is offloaded with its full output, and the turn budget still applies.
+- **Honors a budget the call set.** A result that fits its call's own `maxOutputTokens` (Fabric), `// @options: {"max_output_tokens": ...}` (`codemode` / Fabric), or `maxTokens` (Fovea) is what the caller asked to see, so it stays inline; offloading it would only force a read back. A truncated result did not fit and is offloaded with its full output when available, and the turn budget still applies.
 - **Compacts oversized errors.** An error result of 4 KB or more keeps its most useful diagnostic lines inline, plus a handle to the complete output.
 - **Compacts verbose edit results.** A successful edit whose result carries a diff or patch of 2 KB or more keeps its acknowledgment inline; the full diff stays readable.
-- **Completes Fabric-truncated output when possible.** Fabric caps a `fabric_exec` result at 50,000 characters and saves the full text to a temporary file that it soon deletes. CE stores the full text when that artifact is available and valid. Otherwise it stores the visible fragment and explicitly warns that the full output was not recovered.
+- **Completes truncated output when possible.** Fabric (`fabric_exec`) and Pi's built-in `bash`, `powershell`, and `codemode` tools truncate oversized output and spill the full text to a temporary file. CE stores the full text when that artifact is available and valid. Otherwise it stores the visible fragment and explicitly warns that the full output was not recovered.
 - **Leaves intermediate values alone.** Inside a Fabric program, tool results are program data. CE uses Pi's explicit `parentToolCallId` lineage for native `executeTool` calls, plus legacy Fabric IDs. Concurrent unrelated calls remain model-boundary results.
 - **Optionally budgets a whole turn.** `turnBudgetBytes` is a soft aggregate limit for newly exposed text, not a rewrite of history. Later results can be offloaded even below the per-result threshold. Tiny results, exact-recovery notices, unavailable storage/read paths and self-capped helpers can exceed the soft limit; nothing is discarded to force it.
 - **Keeps exposed messages stable.** CE rewrites a result once, before the model first sees it, and never edits earlier messages, so provider prompt caches stay valid. Pi's session compaction handles accumulated history.
@@ -143,7 +143,7 @@ The package also ships a skill that teaches the model how to read handles.
 
 ## Verification
 
-Development tests use Pi 1.4 and require Node 22.19+ (CI uses Node 24). Host peer ranges remain unrestricted for compatibility with older Pi installations.
+Development tests use Pi 1.6 and require Node 22.19+ (CI uses Node 24). Host peer ranges remain unrestricted for compatibility with older Pi installations.
 
 ```sh
 npm ci

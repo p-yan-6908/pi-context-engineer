@@ -81,6 +81,8 @@ export interface StoreOptions {
 export interface StoreWriteOptions {
   contentType?: StoreEntry["contentType"];
   expiresAt?: string;
+  /** Skip computing StoreHandle.preview when the caller builds its own notice preview. */
+  skipPreview?: boolean;
 }
 
 export interface ReadOptions {
@@ -296,63 +298,92 @@ export class ContextStore {
             : {}),
       };
 
-      const handle = this.handleResult(entry, data);
+      const handle = this.handleResult(entry, data, writeOptions.skipPreview === true);
       if (!admit(handle)) return undefined;
-      entries = this.cleanEntries(entries);
+      const beforeClean = entries.length;
+      entries = this.filterCleanEntries(entries);
+      let pruned = entries.length !== beforeClean;
       if (existingByHash) {
         existingByHash.lastAccessed = now;
         existingByHash.updatedAt = now;
+        const refreshedExpiry = writeOptions.expiresAt
+          ? writeOptions.expiresAt
+          : this.options.ttlMs
+            ? new Date(Date.now() + this.options.ttlMs).toISOString()
+            : undefined;
+        if (refreshedExpiry) {
+          const existingExpiryMs = existingByHash.expiresAt ? Date.parse(existingByHash.expiresAt) : NaN;
+          const refreshedMs = Date.parse(refreshedExpiry);
+          if (writeOptions.expiresAt || !Number.isFinite(existingExpiryMs) || refreshedMs > existingExpiryMs) {
+            existingByHash.expiresAt = refreshedExpiry;
+          }
+        }
       } else {
         this.writeBlob(entry.blobPath, data);
         entries.push(entry);
       }
+      const evicted = this.evictOverBudget(entries, entry.id);
+      if (evicted.removed > 0) {
+        entries = evicted.entries;
+        pruned = true;
+      }
       this.writeIndex(entries);
-      this.gcLocked(entry.id);
+      if (pruned) this.pruneUnreferencedBlobs(entries);
       return handle;
     });
   }
 
   /** Read a UTF-8 byte range, matching lines, a Fabric section, or a focused JSON path. */
   read(id: string, opts: ReadOptions = {}): ReadResult {
-    return this.withLock(() => {
-      let entries = this.loadAll();
-      entries = this.cleanEntries(entries);
-      const entry = entries.find((candidate) => candidate.id === id);
-      if (!entry) {
-        if (entries.length !== this.loadAll().length) this.writeIndex(entries);
-        return this.errorResult(id, `Error: no stored result with id "${id}".`);
-      }
+    const resolved = this.withLock((): { entry: StoreMetadata; fd: number } | ReadResult => {
+      const entries = this.loadAll();
+      const index = entries.findIndex((candidate) => candidate.id === id);
+      if (index < 0) return this.errorResult(id, `Error: no stored result with id "${id}".`);
+      const entry = entries[index];
       if (this.isExpired(entry)) {
-        entries = entries.filter((candidate) => candidate.id !== id);
-        this.writeIndex(entries);
-        this.pruneUnreferencedBlobs(entries);
+        const remaining = entries.filter((candidate) => candidate.id !== id);
+        this.writeIndex(remaining);
+        this.pruneUnreferencedBlobs(remaining);
         return this.errorResult(id, `Error: stored result "${id}" has expired.`);
       }
-
-      const blob = this.blobPath(entry);
       if (!this.hasUsableBlob(entry)) {
-        entries = entries.filter((candidate) => candidate.id !== id);
-        this.writeIndex(entries);
+        const remaining = entries.filter((candidate) => candidate.id !== id);
+        this.writeIndex(remaining);
         return this.errorResult(id, `Error: stored result "${id}" is unavailable (missing payload blob).`);
       }
 
+      let fd: number;
+      try {
+        fd = openSync(this.blobPath(entry), "r");
+      } catch {
+        const remaining = entries.filter((candidate) => candidate.id !== id);
+        this.writeIndex(remaining);
+        return this.errorResult(id, `Error: stored result "${id}" is unavailable (missing payload blob).`);
+      }
       entry.lastAccessed = new Date().toISOString();
       this.writeIndex(entries);
+      return { entry, fd };
+    });
 
+    if (!("fd" in resolved)) return resolved;
+    const { entry, fd } = resolved;
+    try {
       if (opts.jsonPath !== undefined) {
-        const data = readFileSync(blob, "utf8");
+        const data = this.readFdBytes(fd, 0, entry.bytes).toString("utf8");
         return this.readJsonPath(entry, data, opts);
       }
 
       if (opts.section !== undefined) {
-        const data = readFileSync(blob, "utf8");
+        const data = this.readFdBytes(fd, 0, entry.bytes).toString("utf8");
         return this.readSection(entry, data, opts);
       }
 
-      if (opts.query !== undefined) return this.readQuery(entry, blob, opts);
+      if (opts.query !== undefined) return this.readQuery(entry, fd, opts);
 
-      return this.readRange(entry, blob, opts);
-    });
+      return this.readRange(entry, fd, opts);
+    } finally {
+      closeSync(fd);
+    }
   }
 
   /** List metadata only; payload data is never parsed or returned. Expired entries are pruned first. */
@@ -432,10 +463,8 @@ export class ContextStore {
         writeFileSync(fd, `${process.pid}\n`, "utf8");
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        try {
-          if (Date.now() - statSync(this.lockFile).mtimeMs > LOCK_TIMEOUT_MS) unlinkSync(this.lockFile);
-        } catch {
-          // The owner may have released the lock between stat and unlink.
+        if (this.isLockStale()) {
+          try { unlinkSync(this.lockFile); } catch { /* another recovery path may have removed it */ }
         }
         if (Date.now() >= deadline) throw new Error(`Timed out acquiring context store lock: ${this.lockFile}`);
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_RETRY_MS);
@@ -445,7 +474,6 @@ export class ContextStore {
     try {
       return fn();
     } finally {
-      try { fsyncSync(fd); } catch { /* lock durability is not required */ }
       closeSync(fd);
       try { unlinkSync(this.lockFile); } catch { /* another recovery path may have removed it */ }
     }
@@ -517,32 +545,47 @@ export class ContextStore {
     }
   }
 
-  private readBlobBytes(path: string, offset: number, length: number): Buffer {
+  private isLockStale(): boolean {
+    try {
+      const info = statSync(this.lockFile);
+      if (Date.now() - info.mtimeMs > LOCK_TIMEOUT_MS) return true;
+      const pid = Number(readFileSync(this.lockFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+        try {
+          process.kill(pid, 0);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+        }
+      }
+    } catch {
+      // The owner may have released the lock between stat and read.
+    }
+    return false;
+  }
+
+  private readFdBytes(fd: number, offset: number, length: number): Buffer {
     if (length <= 0) return Buffer.alloc(0);
-    const fd = openSync(path, "r");
     const buffer = Buffer.alloc(length);
     let total = 0;
-    try {
-      while (total < length) {
-        const count = readSync(fd, buffer, total, length - total, offset + total);
-        if (count === 0) break;
-        total += count;
-      }
-    } finally {
-      closeSync(fd);
+    while (total < length) {
+      const count = readSync(fd, buffer, total, length - total, offset + total);
+      if (count === 0) break;
+      total += count;
     }
     return buffer.subarray(0, total);
   }
 
-  private alignUtf8Start(path: string, offset: number): number {
+  private alignUtf8Start(fd: number, offset: number): number {
     let actual = offset;
-    while (actual > 0 && isContinuationByte(this.readBlobBytes(path, actual, 1)[0])) actual--;
+    const single = Buffer.allocUnsafe(1);
+    while (actual > 0 && readSync(fd, single, 0, 1, actual) === 1 && isContinuationByte(single[0])) actual--;
     return actual;
   }
 
-  private alignUtf8End(path: string, end: number, totalBytes: number): number {
+  private alignUtf8End(fd: number, end: number, totalBytes: number): number {
     let actual = end;
-    while (actual < totalBytes && isContinuationByte(this.readBlobBytes(path, actual, 1)[0])) actual++;
+    const single = Buffer.allocUnsafe(1);
+    while (actual < totalBytes && readSync(fd, single, 0, 1, actual) === 1 && isContinuationByte(single[0])) actual++;
     return actual;
   }
 
@@ -556,7 +599,7 @@ export class ContextStore {
     };
   }
 
-  private readRange(entry: StoreMetadata, blob: string, opts: ReadOptions): ReadResult {
+  private readRange(entry: StoreMetadata, fd: number, opts: ReadOptions): ReadResult {
     const totalBytes = entry.bytes;
     const requestedOffset = Math.max(0, Math.min(totalBytes, Math.floor(Number(opts.offset) || 0)));
     const requestedLength = Math.max(0, Math.floor(Number(opts.length ?? DEFAULT_PREVIEW_BYTES * 4) || 0));
@@ -575,9 +618,9 @@ export class ContextStore {
     // Expand both boundaries to complete code points. This may return up to
     // three bytes beyond the requested end, but never emits U+FFFD for a valid
     // payload and always provides a copyable progress offset.
-    const actualOffset = this.alignUtf8Start(blob, requestedOffset);
-    const actualEnd = this.alignUtf8End(blob, requestedEnd, totalBytes);
-    const content = this.readBlobBytes(blob, actualOffset, Math.max(0, actualEnd - actualOffset)).toString("utf8");
+    const actualOffset = this.alignUtf8Start(fd, requestedOffset);
+    const actualEnd = this.alignUtf8End(fd, requestedEnd, totalBytes);
+    const content = this.readFdBytes(fd, actualOffset, Math.max(0, actualEnd - actualOffset)).toString("utf8");
     const truncated = actualEnd < totalBytes;
     return {
       ...this.baseResult(entry),
@@ -669,6 +712,18 @@ export class ContextStore {
     const sectionBytes = bytes.byteLength;
     const requestedOffset = Math.max(0, Math.min(sectionBytes, Math.floor(Number(opts.offset) || 0)));
     const requestedLength = Math.max(0, Math.floor(Number(opts.length ?? DEFAULT_PREVIEW_BYTES * 4) || 0));
+    if (requestedLength === 0) {
+      return {
+        ...this.baseResult(entry),
+        section,
+        sectionBytes,
+        bytesRead: 0,
+        offset: requestedOffset,
+        ...(requestedOffset < sectionBytes ? { nextOffset: requestedOffset } : {}),
+        content: "",
+        truncated: requestedOffset < sectionBytes,
+      };
+    }
     // Expand to complete code points, as ranged reads do.
     let start = requestedOffset;
     while (start > 0 && start < sectionBytes && (bytes[start] & 0xc0) === 0x80) start--;
@@ -690,7 +745,7 @@ export class ContextStore {
     };
   }
 
-  private readQuery(entry: StoreMetadata, blob: string, opts: ReadOptions): ReadResult {
+  private readQuery(entry: StoreMetadata, fd: number, opts: ReadOptions): ReadResult {
     const terms = [...new Set((Array.isArray(opts.query) ? opts.query : [opts.query]).map((term) => String(term ?? "")))]
       .filter(Boolean).slice(0, MAX_QUERY_TERMS);
     if (terms.length === 0) return this.errorResult(entry.id, "Error: query needs at least one non-empty term.");
@@ -701,8 +756,8 @@ export class ContextStore {
     catch { return this.errorResult(entry.id, `Error: invalid regex in query ${JSON.stringify(opts.query)}.`); }
     const scanPrefix = regex && entry.bytes > REGEX_SCAN_BYTES;
     const data = scanPrefix
-      ? this.readBlobBytes(blob, 0, this.alignUtf8Start(blob, REGEX_SCAN_BYTES)).toString("utf8")
-      : readFileSync(blob, "utf8");
+      ? this.readFdBytes(fd, 0, this.alignUtf8Start(fd, REGEX_SCAN_BYTES)).toString("utf8")
+      : this.readFdBytes(fd, 0, entry.bytes).toString("utf8");
     const lines = data.split("\n");
     const contextLines = Math.max(0, Math.min(50, Math.floor(opts.contextLines ?? DEFAULT_CONTEXT_LINES)));
     const maxMatches = Math.max(1, Math.floor(opts.maxMatches ?? Number.MAX_SAFE_INTEGER));
@@ -713,8 +768,9 @@ export class ContextStore {
       try {
         if (typeof opts.cursor !== "string" || opts.cursor.length > 256) throw new Error();
         const [version, signature, line, byte] = JSON.parse(Buffer.from(opts.cursor, "base64url").toString("utf8"));
-        if (version !== 1 || signature !== fingerprint || !Number.isInteger(line) || line < 0 || line >= lines.length ||
-          !Number.isInteger(byte) || byte < 0 || byte > Buffer.byteLength(lines[line], "utf8") ||
+        const lineBytes = Number.isInteger(line) && line >= 0 && line < lines.length ? Buffer.byteLength(lines[line], "utf8") : -1;
+        if (version !== 1 || signature !== fingerprint || lineBytes < 0 ||
+          !Number.isInteger(byte) || byte < 0 || (byte > 0 && byte >= lineBytes) ||
           (byte > 0 && (Buffer.from(lines[line])[byte] & 0xc0) === 0x80)) throw new Error();
         firstLine = line; firstByte = byte;
       } catch { return this.errorResult(entry.id, "Error: invalid query cursor; use nextCursor with the same handle and query options."); }
@@ -747,10 +803,18 @@ export class ContextStore {
       return { ...this.baseResult(entry), content, bytesRead: Buffer.byteLength(content), matchedLines: [], totalMatches,
         ...(termMatches ? { termMatches } : {}), ...(scanPrefix ? { scanTruncated: true } : {}), truncated: scanPrefix };
     }
+    // Only build context windows for hits eligible on this page (trailing
+    // context of pre-cursor hits plus up to maxMatches hits from firstLine on).
+    // Excluding the lookahead hit keeps its leading context on the next page.
+    const preCursorHits = matches.filter((line) => line < firstLine);
+    const pageHits = matches.filter((line) => line >= firstLine);
+    const activePageHits = pageHits.slice(0, maxMatches);
+    const nextHit = pageHits[maxMatches];
+    const activeMatches = [...preCursorHits, ...activePageHits];
     // Union the page's context intervals first: each physical source line appears once,
     // even when every adjacent line matches. Cursors advance through that union.
     const windows: Array<[number, number]> = [];
-    for (const line of matches) {
+    for (const line of activeMatches) {
       const start = Math.max(0, line - contextLines), end = Math.min(lines.length - 1, line + contextLines);
       const previous = windows[windows.length - 1];
       if (previous && start <= previous[1] + 1) previous[1] = Math.max(previous[1], end);
@@ -787,7 +851,13 @@ export class ContextStore {
           // The conservative reserve may exceed a tiny page even though one
           // complete row fits. In particular an empty context line has no byte
           // prefix for the binary search below, but must still make progress.
-          const afterLine = line < end || windows.some(([s]) => s > end) ? cursorFor(line + 1) : undefined;
+          let afterLine: string | undefined;
+          if (line < end) afterLine = cursorFor(line + 1);
+          else {
+            const laterWindow = windows.find(([s]) => s > end);
+            if (laterWindow) afterLine = cursorFor(laterWindow[0]);
+            else if (nextHit !== undefined) afterLine = cursorFor(Math.max(line + 1, Math.max(0, nextHit - contextLines)));
+          }
           const whole = makeResult([row], hit ? [line + 1] : [], afterLine);
           if (size(whole) <= budget) return whole;
           // A single long line can exceed a page. Page its UTF-8 bytes without
@@ -808,47 +878,51 @@ export class ContextStore {
         if (hit) pageMatches.push(line + 1);
       }
     }
+    if (!nextCursor && nextHit !== undefined) {
+      const lastEnd = windows.length ? windows[windows.length - 1][1] : firstLine - 1;
+      nextCursor = cursorFor(Math.max(lastEnd + 1, Math.max(0, nextHit - contextLines)), 0);
+    }
     return makeResult(rows, pageMatches, nextCursor);
   }
 
-  private cleanEntries(entries: StoreMetadata[], options = this.options): StoreMetadata[] {
-    const kept: StoreMetadata[] = [];
-    let changed = false;
-    for (const entry of entries) {
-      if (this.isExpired(entry, options) || !this.hasUsableBlob(entry)) {
-        changed = true;
-        continue;
-      }
-      kept.push(entry);
+  private filterCleanEntries(entries: StoreMetadata[], options = this.options): StoreMetadata[] {
+    return entries.filter((entry) => !this.isExpired(entry, options) && this.hasUsableBlob(entry));
+  }
+
+  private evictOverBudget(
+    entries: StoreMetadata[],
+    protectedId?: string,
+    options = this.options,
+  ): { entries: StoreMetadata[]; removed: number; bytes: number } {
+    let bytes = entries.reduce((total, entry) => total + entry.bytes, 0);
+    if (options.maxBytes === undefined || options.maxBytes < 0 || bytes <= options.maxBytes) {
+      return { entries, removed: 0, bytes };
     }
-    if (changed) {
-      this.writeIndex(kept);
-      this.pruneUnreferencedBlobs(kept);
+    const oldest = [...entries].sort((a, b) => (a.lastAccessed ?? a.created).localeCompare(b.lastAccessed ?? b.created));
+    const removedIds = new Set<string>();
+    for (const entry of oldest) {
+      if (bytes <= options.maxBytes) break;
+      if (entry.id === protectedId) continue;
+      removedIds.add(entry.id);
+      bytes -= entry.bytes;
     }
-    return kept;
+    if (removedIds.size === 0) return { entries, removed: 0, bytes };
+    return {
+      entries: entries.filter((candidate) => !removedIds.has(candidate.id)),
+      removed: removedIds.size,
+      bytes,
+    };
   }
 
   private gcLocked(protectedId?: string, options = this.options): { entries: StoreMetadata[]; removed: number; bytes: number } {
-    let entries = this.loadAll();
-    const before = entries.length;
-    entries = this.cleanEntries(entries, options);
-    let removed = before - entries.length;
-    let bytes = entries.reduce((total, entry) => total + entry.bytes, 0);
-
-    if (options.maxBytes !== undefined && options.maxBytes >= 0 && bytes > options.maxBytes) {
-      const oldest = [...entries].sort((a, b) => (a.lastAccessed ?? a.created).localeCompare(b.lastAccessed ?? b.created));
-      for (const entry of oldest) {
-        if (bytes <= options.maxBytes) break;
-        if (entry.id === protectedId) continue;
-        entries = entries.filter((candidate) => candidate.id !== entry.id);
-        bytes -= entry.bytes;
-        removed++;
-      }
-      this.writeIndex(entries);
-    }
-
-    this.pruneUnreferencedBlobs(entries);
-    return { entries, removed, bytes };
+    const loaded = this.loadAll();
+    const cleaned = this.filterCleanEntries(loaded, options);
+    const expiredRemoved = loaded.length - cleaned.length;
+    const evicted = this.evictOverBudget(cleaned, protectedId, options);
+    const removed = expiredRemoved + evicted.removed;
+    if (removed > 0) this.writeIndex(evicted.entries);
+    this.pruneUnreferencedBlobs(evicted.entries);
+    return { entries: evicted.entries, removed, bytes: evicted.bytes };
   }
 
   private pruneUnreferencedBlobs(entries: StoreMetadata[]): void {
@@ -863,6 +937,7 @@ export class ContextStore {
     if (
       typeof raw.id !== "string" ||
       typeof raw.key !== "string" ||
+      typeof raw.contentHash !== "string" ||
       !/^[a-f0-9]{64}$/.test(raw.contentHash)
     ) return null;
     const created = typeof raw.created === "string" ? raw.created : new Date().toISOString();
@@ -894,18 +969,22 @@ export class ContextStore {
   private isExpired(entry: StoreMetadata, options = this.options): boolean {
     if (entry.expiresAt && Date.parse(entry.expiresAt) <= Date.now()) return true;
     // ttlMs=0 explicitly means no age-based expiry.
-    return options.ttlMs !== undefined && options.ttlMs > 0 && Date.parse(entry.created) + options.ttlMs <= Date.now();
+    const anchor = Date.parse(entry.updatedAt || entry.created);
+    return options.ttlMs !== undefined && options.ttlMs > 0 && anchor + options.ttlMs <= Date.now();
   }
 
-  private handleResult(entry: StoreMetadata, data: string): StoreHandle {
-    const preview = redactSecrets(structuralPreview(data, DEFAULT_PREVIEW_BYTES, entry.contentType));
-    const truncated = entry.bytes > DEFAULT_PREVIEW_BYTES;
+  private handleResult(entry: StoreMetadata, data: string, skipPreview = false): StoreHandle {
+    let preview = "";
+    if (!skipPreview) {
+      const rendered = redactSecrets(structuralPreview(data, DEFAULT_PREVIEW_BYTES, entry.contentType));
+      preview = entry.bytes > DEFAULT_PREVIEW_BYTES ? rendered + "\n... [truncated, use ctx_read to inspect]" : rendered;
+    }
     return {
       id: entry.id,
       key: entry.key,
       source: entry.source,
       contentType: entry.contentType,
-      preview: truncated ? preview + "\n... [truncated, use ctx_read to inspect]" : preview,
+      preview,
       bytes: entry.bytes,
       estimatedTokens: entry.estimatedTokens,
     };
@@ -927,6 +1006,38 @@ export class ContextStore {
   }
 }
 
+function unescapeSingleQuotedKey(raw: string): string | undefined {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] !== "\\") {
+      out += raw[i];
+      continue;
+    }
+    if (i + 1 >= raw.length) return undefined;
+    const next = raw[++i];
+    switch (next) {
+      case "'": out += "'"; break;
+      case '"': out += '"'; break;
+      case "\\": out += "\\"; break;
+      case "/": out += "/"; break;
+      case "b": out += "\b"; break;
+      case "f": out += "\f"; break;
+      case "n": out += "\n"; break;
+      case "r": out += "\r"; break;
+      case "t": out += "\t"; break;
+      case "u": {
+        const hex = raw.slice(i + 1, i + 5);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined;
+        out += String.fromCharCode(parseInt(hex, 16));
+        i += 4;
+        break;
+      }
+      default: out += next; break;
+    }
+  }
+  return out;
+}
+
 function parseJsonPath(path: string): Array<string | number> | string {
   const input = path.trim();
   if (!input) return "JSON path must not be empty.";
@@ -934,7 +1045,10 @@ function parseJsonPath(path: string): Array<string | number> | string {
 
   const segments: Array<string | number> = [];
   let index = input.startsWith("$") ? 1 : 0;
-  if (input.startsWith(".", index)) index++;
+  if (index === 1 && input[index] === ".") {
+    index++;
+    if (index >= input.length) return `JSON path "${path}" ends after a separator.`;
+  }
 
   while (index < input.length) {
     if (input[index] === ".") {
@@ -943,15 +1057,47 @@ function parseJsonPath(path: string): Array<string | number> | string {
     }
 
     if (input[index] === "[") {
-      const close = input.indexOf("]", index + 1);
-      if (close < 0) return `JSON path "${path}" has an unclosed bracket.`;
-      const token = input.slice(index + 1, close).trim();
-      if (/^\d+$/.test(token)) segments.push(Number(token));
-      else if ((token.startsWith("\"") && token.endsWith("\"")) || (token.startsWith("'") && token.endsWith("'"))) {
-        segments.push(token.slice(1, -1));
-      } else {
-        return `JSON path "${path}" has an invalid bracket segment "${token}".`;
+      let pos = index + 1;
+      while (pos < input.length && /\s/.test(input[pos])) pos++;
+      const opener = input[pos];
+      if (opener === '"' || opener === "'") {
+        let cursor = pos + 1;
+        let closed = false;
+        while (cursor < input.length) {
+          if (input[cursor] === "\\") {
+            cursor += 2;
+            continue;
+          }
+          if (input[cursor] === opener) {
+            closed = true;
+            break;
+          }
+          cursor++;
+        }
+        if (!closed) return `JSON path "${path}" has an unclosed bracket.`;
+        const quoted = input.slice(pos, cursor + 1);
+        let after = cursor + 1;
+        while (after < input.length && /\s/.test(input[after])) after++;
+        if (input[after] !== "]") return `JSON path "${path}" has an unclosed bracket.`;
+        if (opener === '"') {
+          try {
+            segments.push(JSON.parse(quoted) as string);
+          } catch {
+            return `JSON path "${path}" has an invalid bracket segment ${quoted}.`;
+          }
+        } else {
+          const decoded = unescapeSingleQuotedKey(quoted.slice(1, -1));
+          if (decoded === undefined) return `JSON path "${path}" has an invalid bracket segment ${quoted}.`;
+          segments.push(decoded);
+        }
+        index = after + 1;
+        continue;
       }
+      const close = input.indexOf("]", pos);
+      if (close < 0) return `JSON path "${path}" has an unclosed bracket.`;
+      const token = input.slice(pos, close).trim();
+      if (/^\d+$/.test(token)) segments.push(Number(token));
+      else return `JSON path "${path}" has an invalid bracket segment "${token}".`;
       index = close + 1;
       continue;
     }

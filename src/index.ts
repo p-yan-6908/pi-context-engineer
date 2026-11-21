@@ -13,10 +13,20 @@ import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
-import { ContextStore, DEFAULT_CONTEXT_STORE_TTL_MS, MAX_CONTEXT_STORE_BYTES } from "./store.js";
+import { ContextStore, DEFAULT_CONTEXT_STORE_TTL_MS, MAX_CONTEXT_STORE_BYTES, redactSecrets } from "./store.js";
 import { buildPreview, compactErrorOutput, fabricSectionNames, isVerboseEditAcknowledgement, type PreviewContentType } from "./preview.js";
 import { ceTools, isErrorResult, NESTED_READ_BUDGET_BYTES, type ToolContext } from "./tools.js";
-import { enableFabricContextReadForChild, FABRIC_CONTEXT_READ_TOOL, FABRIC_DEFAULT_MAX_OUTPUT_CHARS, fabricOutputBudgetTokens, hasFabricFullOutputNotice, readFabricFullOutput } from "./compat/fabric.js";
+import {
+  enableFabricContextReadForChild,
+  FABRIC_CONTEXT_READ_TOOL,
+  FABRIC_DEFAULT_MAX_OUTPUT_CHARS,
+  fabricOutputBudgetTokens,
+  hasFabricFullOutputNotice,
+  hasPiSpilledOutputNotice,
+  parseCodeOptionsMaxOutputTokens,
+  readFabricFullOutput,
+  readPiSpilledFullOutput,
+} from "./compat/fabric.js";
 import { ContextTelemetry, REPEATED_OFFLOADED_CALL_NOTE, type ContextSummary, type NextCallFollowUp, type ReadTelemetry } from "./telemetry.js";
 import { FabricExecutionScopes } from "./execution-scope.js";
 export { projectToolResult } from "./projection.js";
@@ -126,10 +136,12 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" ? value as Record<string, unknown> : undefined;
 }
 
-/** The output budget a call set itself, in tokens of four bytes: Fovea's maxTokens or fabric_exec's maxOutputTokens. */
+/** The output budget a call set itself, in tokens of four bytes: Fovea's maxTokens, fabric_exec's maxOutputTokens, or codemode's @options max_output_tokens. */
 function callOutputBudget(toolName: string, input: Record<string, unknown>): number | undefined {
   if (/^(?:fovea_|extensions\.fovea_)/.test(toolName)) return typeof input.maxTokens === "number" ? input.maxTokens : undefined;
-  return toolName === "fabric_exec" ? fabricOutputBudgetTokens(input) : undefined;
+  if (toolName === "fabric_exec") return fabricOutputBudgetTokens(input);
+  if (toolName === "codemode") return parseCodeOptionsMaxOutputTokens(input.code);
+  return undefined;
 }
 
 function inputHint(input: Record<string, unknown>): string {
@@ -143,17 +155,25 @@ function strategyForTool(toolName: string): "WRITE" | "SELECT" | "COMPRESS" | "P
   return "PASS";
 }
 
-type ReadSurface = "model" | "fabric";
+type ReadSurface = "model" | "fabric" | "codemode";
+
+function readToolForSurface(surface: ReadSurface): string {
+  if (surface === "fabric") return "extensions.ctx_read";
+  if (surface === "codemode") return "tools.ctx_read";
+  return "ctx_read";
+}
 
 function readRecipe(id: string, surface: ReadSurface): string {
-  const tool = surface === "fabric" ? "extensions.ctx_read" : "ctx_read";
-  return `${tool}({ id: "${id}", offset: 0, length: 2048 })`;
+  return `${readToolForSurface(surface)}({ id: "${id}", offset: 0, length: 2048 })`;
 }
 
 /** TypeBox schema for one JSON-schema property of a CE tool definition. */
 function propertySchema(schema: Record<string, unknown>): TSchema {
   const options = typeof schema.description === "string" ? { description: schema.description } : {};
   if (Array.isArray(schema.anyOf)) return Type.Union(schema.anyOf.map((member) => propertySchema(member as Record<string, unknown>)), options);
+  if (Array.isArray(schema.enum) && schema.enum.length > 0 && schema.enum.every((value) => typeof value === "string" || typeof value === "number" || typeof value === "boolean")) {
+    return Type.Union(schema.enum.map((value) => Type.Literal(value as string | number | boolean)), options);
+  }
   switch (schema.type) {
     case "string": return Type.String(options);
     case "integer": return Type.Integer(options);
@@ -205,6 +225,8 @@ function formatReads(reads: ContextSummary["offloadFollowUp"]["reads"]): string 
     `query ${reads.query} (${reads.queryMisses} without matches), section ${reads.section}, jsonPath ${reads.jsonPath}`;
 }
 
+type IncompleteOutputKind = false | "fabric" | "spilled";
+
 function formatHandleText(
   id: string,
   bytes: number,
@@ -213,12 +235,13 @@ function formatHandleText(
   previewBytes: number,
   surface: ReadSurface = "model",
   contentType: PreviewContentType = "unknown",
-  readsHandles: false | { keepInlineTokens?: number } = false,
+  readsHandles: false | { keepInlineTokens?: number; keepInlineCodemodeTokens?: number } = false,
   repeated = false,
-  incompleteFabricOutput = false,
+  incompleteOutput: IncompleteOutputKind = false,
 ): string {
   const preview = buildPreview(text, previewBytes);
-  const tool = surface === "fabric" ? "extensions.ctx_read" : "ctx_read";
+  const redactedPreview = redactSecrets(preview.text);
+  const tool = readToolForSurface(surface);
   const sections = fabricSectionNames(text);
   let args = `offset: ${repeated ? 0 : preview.readFrom ?? 0}, length: 4096`;
   if (sections?.length) args = `section: ${JSON.stringify(sections[0])}`;
@@ -233,14 +256,23 @@ function formatHandleText(
     args = `jsonPath: ${JSON.stringify(path)}`;
   }
   const call = `${tool}({ id: ${JSON.stringify(id)}, ${args} })`;
-  const status = incompleteFabricOutput
+  const readLine = surface === "fabric" ? `(await ${call}).text` : surface === "codemode" ? `await ${call}` : call;
+  const status = incompleteOutput === "fabric"
     ? `${repeated ? "; already introduced this session" : ""}; only Fabric's truncated output was stored; full output artifact unavailable or rejected`
-    : repeated ? "; already introduced this session" : "; full result stored; read instead of re-running";
+    : incompleteOutput === "spilled"
+      ? `${repeated ? "; already introduced this session" : ""}; only truncated output was stored; full output file unavailable or rejected`
+      : repeated ? "; already introduced this session" : "; full result stored; read instead of re-running";
+  const inlineBudgetHint = readsHandles
+    ? readsHandles.keepInlineTokens
+      ? `, or set maxOutputTokens: ${readsHandles.keepInlineTokens} to keep a result this size inline`
+      : readsHandles.keepInlineCodemodeTokens
+        ? `, or start the script with // @options: {"max_output_tokens": ${readsHandles.keepInlineCodemodeTokens}} to keep a result this size inline`
+        : ""
+    : "";
   return `[offloaded to handle "${id}" — ${bytes} bytes (~${estimatedTokens} tokens)${status}.]\n` +
-    `Read: ${surface === "fabric" ? `(await ${call}).text` : call}\n` +
-    (readsHandles ? "This program read stored handles: filter inside the program and return only the selection or a digest" +
-      (readsHandles.keepInlineTokens ? `, or set maxOutputTokens: ${readsHandles.keepInlineTokens} to keep a result this size inline` : "") + ".\n" : "") +
-    (repeated ? "" : `Preview (up to ${previewBytes} bytes):\n${preview.text}`);
+    `Read: ${readLine}\n` +
+    (readsHandles ? `This program read stored handles: filter inside the program and return only the selection or a digest${inlineBudgetHint}.\n` : "") +
+    (repeated ? "" : `Preview (up to ${previewBytes} bytes):\n${redactedPreview}`);
 }
 
 // ---- Extension setup ----
@@ -254,6 +286,9 @@ export default function contextEngineer(pi: ExtensionAPI): void {
   const readSurfaceFor = (toolName: string): ReadSurface | undefined => {
     if (toolName === "fabric_exec") return fabricContextRead ? "fabric" : undefined;
     const active = pi.getActiveTools?.();
+    if (toolName === "codemode") {
+      return !active || active.includes(FABRIC_CONTEXT_READ_TOOL) ? "codemode" : undefined;
+    }
     if (!active || active.includes(FABRIC_CONTEXT_READ_TOOL)) return "model";
     return fabricContextRead && active.includes("fabric_exec") ? "fabric" : undefined;
   };
@@ -279,6 +314,8 @@ export default function contextEngineer(pi: ExtensionAPI): void {
   // Track only explicit lineage, never the presence of another running program.
   const fabricExecutions = new FabricExecutionScopes();
   const turnExposure = new Map<string, number>();
+  const turnSeq = new Map<string, number>();
+  const sawTurnStart = new Set<string>();
   const remainingTurnBytes = (cwd: string, cfg: CeConfig): number => {
     const budget = boundedNumber(cfg.turnBudgetBytes, 0);
     return budget > 0 ? Math.max(0, budget - (turnExposure.get(cwd) ?? 0)) : Infinity;
@@ -289,8 +326,12 @@ export default function contextEngineer(pi: ExtensionAPI): void {
     seenNotices.add(noticeKey(cwd, id));
     if (seenNotices.size > 1024) seenNotices.delete(seenNotices.values().next().value!);
   };
-  pi.on("turn_start", async (_event, ctx) => { turnExposure.delete(ctx.cwd); });
-  // fabric_exec calls whose program reads handles; see formatHandleText.
+  pi.on("turn_start", async (_event, ctx) => {
+    turnExposure.delete(ctx.cwd);
+    turnSeq.set(ctx.cwd, (turnSeq.get(ctx.cwd) ?? 0) + 1);
+    sawTurnStart.add(ctx.cwd);
+  });
+  // fabric_exec / codemode calls whose program reads handles; see formatHandleText.
   const handleReadingCalls = new Set<string>();
   // Offloaded calls by tool and input. Repeating one suggests the handle went
   // unused; telemetry reports it through offloadFollowUp.
@@ -305,16 +346,16 @@ export default function contextEngineer(pi: ExtensionAPI): void {
   };
   const telemetry = new ContextTelemetry();
   // Boundary offloads whose next model call is still to come, by workspace,
-  // with the tool that produced each. Whether that call reads the handle is
-  // what offloadFollowUp.nextCall reports.
-  const awaitingNextCall = new Map<string, Map<string, string>>();
+  // with the tool and turn index that produced each. Whether that call reads
+  // the handle is what offloadFollowUp.nextCall reports.
+  const awaitingNextCall = new Map<string, Map<string, { tool: string; turn: number }>>();
   const settleNextCall = (cwd: string, handle: string, followUp: NextCallFollowUp): void => {
     const awaiting = awaitingNextCall.get(cwd);
-    const tool = awaiting?.get(handle);
-    if (tool === undefined) return;
+    const pending = awaiting?.get(handle);
+    if (pending === undefined) return;
     awaiting!.delete(handle);
     telemetry.record(cwd, {
-      strategy: "PASS", tool, handle, mainTokensPrevented: 0, mainTokensInjected: 0, followUp,
+      strategy: "PASS", tool: pending.tool, handle, mainTokensPrevented: 0, mainTokensInjected: 0, followUp,
       note: followUp === "read" ? "next call read the offloaded handle" : "next call did not read the offloaded handle",
     });
   };
@@ -334,12 +375,22 @@ export default function contextEngineer(pi: ExtensionAPI): void {
   // nested results its program consumes.
 
   pi.on("tool_call", async (event, ctx) => {
-    fabricExecutions.observeCall(event.toolCallId, eventParent(event));
+    fabricExecutions.observeCall(event.toolCallId, eventParent(event), event.toolName);
     if (fabricExecutions.isNestedToolResult(event.toolCallId, eventParent(event))) return undefined;
     const awaiting = awaitingNextCall.get(ctx.cwd);
     if (awaiting?.size) {
       const called = JSON.stringify(event.input ?? {});
-      for (const pending of [...awaiting.keys()]) settleNextCall(ctx.cwd, pending, called.includes(pending) ? "read" : "other");
+      const currentTurn = turnSeq.get(ctx.cwd) ?? 0;
+      const trackTurns = sawTurnStart.has(ctx.cwd);
+      for (const [pending, info] of [...awaiting.entries()]) {
+        if (called.includes(pending)) {
+          settleNextCall(ctx.cwd, pending, "read");
+        } else if (!trackTurns || info.turn !== currentTurn) {
+          // A sibling call emitted in the same turn ran before the model saw
+          // the offload notice; wait for the next turn before marking "other".
+          settleNextCall(ctx.cwd, pending, "other");
+        }
+      }
     }
     const handle = offloadedCalls.get(callKey(event.toolName, event.input));
     if (handle && configFor(ctx.cwd).enabled !== false) {
@@ -352,13 +403,13 @@ export default function contextEngineer(pi: ExtensionAPI): void {
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    if (event.toolName !== "fabric_exec") return undefined;
+    if (event.toolName !== "fabric_exec" && event.toolName !== "codemode") return undefined;
 
     const cfg = configFor(ctx.cwd);
     if (cfg.enabled === false) return undefined;
 
-    // Current pi-fabric calls this field `code`; accept the older `program`
-    // spelling as well so the extension remains compatible with both versions.
+    // Current pi-fabric and Pi codemode call this field `code`; accept the
+    // older `program` spelling as well for backward compatibility.
     const input = event.input as { code?: unknown; program?: unknown };
     const program = typeof input.code === "string"
       ? input.code
@@ -395,8 +446,9 @@ export default function contextEngineer(pi: ExtensionAPI): void {
   pi.on("tool_result", async (event, ctx) => {
     const nested = fabricExecutions.isNestedToolResult(event.toolCallId, eventParent(event));
     const derivedFrom = nested ? [] : fabricExecutions.takeReadHandles(event.toolCallId);
-    if (event.toolName === "fabric_exec" && !nested) fabricExecutions.finish(event.toolCallId);
-    const readsHandles = (event.toolName === "fabric_exec" && !nested && handleReadingCalls.delete(event.toolCallId)) || derivedFrom.length > 0;
+    const isProgramTool = event.toolName === "fabric_exec" || event.toolName === "codemode";
+    if (isProgramTool && !nested) fabricExecutions.finish(event.toolCallId);
+    const readsHandles = (isProgramTool && !nested && handleReadingCalls.delete(event.toolCallId)) || derivedFrom.length > 0;
     // Provider proxies are still program data, not model context. Replacing
     // details.result with a handle breaks callers that inspect that value.
     if (nested) return undefined;
@@ -431,10 +483,11 @@ export default function contextEngineer(pi: ExtensionAPI): void {
       (textBlocks.length === 1 && /^\[offloaded to handle "[^"]+"/.test(textBlocks[0].text));
     // A result that fits the output budget its own call set is what the
     // caller asked to see: offloading it would only force a read back.
-    // Fabric's truncation notice means the whole output did not fit.
+    // Fabric or Pi truncation notices mean the whole output did not fit.
     const callBudget = callOutputBudget(event.toolName, input);
+    const hasSpilledNotice = textBlocks.some((block) => hasPiSpilledOutputNotice(event.toolName, block.text, existingDetails));
     const withinCallBudget = callBudget !== undefined && textBytes <= callBudget * 4 &&
-      !textBlocks.some((block) => hasFabricFullOutputNotice(block.text));
+      !textBlocks.some((block) => hasFabricFullOutputNotice(block.text)) && !hasSpilledNotice;
     const compactEditAck = cfg.compactEditResults !== false && textBytes >= 2048 &&
       textBlocks.some((block) => isVerboseEditAcknowledgement(block.text));
 
@@ -452,15 +505,28 @@ export default function contextEngineer(pi: ExtensionAPI): void {
       return undefined;
     }
 
-    // Fabric truncates a final output over its own cap and keeps the full text
-    // in a scratch file it soon deletes; store that text so the handle is
-    // complete. Single-text handles otherwise store the exact text. Multi-text
-    // handles retain every original text and its content-array position.
+    // Fabric and Pi's built-in bash/powershell/codemode truncate oversized
+    // output and spill the full text to a temp file; store that full text when
+    // available and valid so the handle is complete. Single-text handles
+    // otherwise store the exact text. Multi-text handles retain every original
+    // text and its content-array position.
     const fabricFullOutput = event.toolName === "fabric_exec" && textBlocks.length === 1
       ? readFabricFullOutput(textBlocks[0].text) : undefined;
     const incompleteFabricOutput = event.toolName === "fabric_exec" && fabricFullOutput === undefined &&
       textBlocks.some((block) => hasFabricFullOutputNotice(block.text));
-    const payload = fabricFullOutput ?? (textBlocks.length === 1 ? textBlocks[0].text : JSON.stringify({ textBlocks }));
+    const piSpilledRaw = textBlocks.length === 1 && hasSpilledNotice
+      ? readPiSpilledFullOutput(event.toolName, textBlocks[0].text, existingDetails) : undefined;
+    const piSpilledFullOutput = (() => {
+      if (piSpilledRaw === undefined) return undefined;
+      if (event.isError && (event.toolName === "bash" || event.toolName === "powershell")) {
+        const trailer = /\n\n(Command exited with code \d+[^\n]*)$/.exec(textBlocks[0].text)?.[1];
+        if (trailer && !piSpilledRaw.includes(trailer)) return `${piSpilledRaw}\n\n${trailer}`;
+      }
+      return piSpilledRaw;
+    })();
+    const incompletePiSpilledOutput = hasSpilledNotice && piSpilledFullOutput === undefined;
+    const incompleteOutput: IncompleteOutputKind = incompleteFabricOutput ? "fabric" : incompletePiSpilledOutput ? "spilled" : false;
+    const payload = fabricFullOutput ?? piSpilledFullOutput ?? (textBlocks.length === 1 ? textBlocks[0].text : JSON.stringify({ textBlocks }));
     const key = `${event.toolName}-${inputHint(input)}`.replace(/[^a-z0-9-]/gi, "-").slice(0, 48);
     // Preserve media positions and a bounded allowance of short independent
     // text notes. The handle retains ALL original text blocks with indices.
@@ -479,11 +545,17 @@ export default function contextEngineer(pi: ExtensionAPI): void {
       }
     }
     // A handle-reading program that still overflows asked for this text:
-    // name the budget that keeps a result this size inline, where Fabric's
-    // own cap and the turn budget allow it.
-    const handleReads = readsHandles && (event.toolName === "fabric_exec" && fabricFullOutput === undefined &&
-      !incompleteFabricOutput && !overTurnBudget && textBytes <= FABRIC_DEFAULT_MAX_OUTPUT_CHARS
-      ? { keepInlineTokens: Math.ceil(textBytes / 4) } : {});
+    // name the budget that keeps a result this size inline, where the host cap
+    // and the turn budget allow it.
+    const handleReads = readsHandles && (
+      event.toolName === "fabric_exec" && fabricFullOutput === undefined &&
+        !incompleteFabricOutput && !overTurnBudget && textBytes <= FABRIC_DEFAULT_MAX_OUTPUT_CHARS
+        ? { keepInlineTokens: Math.ceil(textBytes / 4) }
+        : event.toolName === "codemode" && piSpilledFullOutput === undefined &&
+            !incompletePiSpilledOutput && !overTurnBudget
+          ? { keepInlineCodemodeTokens: Math.ceil(textBytes / 4) }
+          : {}
+    );
     let replacement = "", visibleBytes = 0;
     let offloaded: ReturnType<ContextStore["writeIf"]>;
     try {
@@ -492,16 +564,18 @@ export default function contextEngineer(pi: ExtensionAPI): void {
       offloaded = storeFor(ctx.cwd, cfg).writeIf(key, event.toolName, payload, (candidate) => {
         const recovery = incompleteFabricOutput
           ? `Only Fabric's truncated output was stored; full output artifact unavailable or rejected. Read stored fragment: ${readRecipe(candidate.id, surface)}`
-          : `Full original ${textBlocks.length === 1 ? "text" : "text blocks (with original indices)"}: ${readRecipe(candidate.id, surface)}`;
+          : incompletePiSpilledOutput
+            ? `Only truncated output was stored; full output file unavailable or rejected. Read stored fragment: ${readRecipe(candidate.id, surface)}`
+            : `Full original ${textBlocks.length === 1 ? "text" : "text blocks (with original indices)"}: ${readRecipe(candidate.id, surface)}`;
         if (event.isError) {
           const room = errorBudget - Buffer.byteLength(recovery, "utf8") - 1;
-          replacement = `${room > 0 ? compactErrorOutput(diagnosticText, room) + "\n" : ""}${recovery}`;
+          replacement = `${room > 0 ? compactErrorOutput(redactSecrets(diagnosticText), room) + "\n" : ""}${recovery}`;
         } else {
-          replacement = formatHandleText(candidate.id, candidate.bytes, candidate.estimatedTokens, payload, previewBytes, surface, candidate.contentType, handleReads, seenNotices.has(noticeKey(ctx.cwd, candidate.id)), incompleteFabricOutput);
+          replacement = formatHandleText(candidate.id, candidate.bytes, candidate.estimatedTokens, payload, previewBytes, surface, candidate.contentType, handleReads, seenNotices.has(noticeKey(ctx.cwd, candidate.id)), incompleteOutput);
         }
         visibleBytes = Buffer.byteLength(replacement, "utf8") + keptBytes;
         return textBytes - visibleBytes >= boundedNumber(cfg.minimumSavingsBytes, 256, 1);
-      });
+      }, { skipPreview: true });
     } catch (err) {
       // Storage failure must not hide results of an already executed action.
       telemetry.recordStorageFailure(ctx.cwd, event.toolName, err);
@@ -524,13 +598,19 @@ export default function contextEngineer(pi: ExtensionAPI): void {
       sourceBytes: textBytes, visibleBytes, mainTokensPrevented: Math.max(0, sourceTokens - visibleTokens),
       mainTokensInjected: visibleTokens, storeTokensWritten: offloaded.estimatedTokens, handle: offloaded.id,
       ...(derivedFrom.length ? { derivedFrom } : {}),
-      note: incompleteFabricOutput ? "Fabric output artifact unavailable; stored truncated result" : event.isError ? "error compacted with exact recovery" : compactEditAck
-        ? "verbose successful edit acknowledgement offloaded" : fabricFullOutput !== undefined
-          ? "Fabric-truncated result offloaded with its full output" : "large final text result offloaded",
+      note: incompleteFabricOutput ? "Fabric output artifact unavailable; stored truncated result"
+        : incompletePiSpilledOutput ? "spilled output file unavailable; stored truncated result"
+        : event.isError ? "error compacted with exact recovery"
+        : compactEditAck ? "verbose successful edit acknowledgement offloaded"
+        : fabricFullOutput !== undefined ? "Fabric-truncated result offloaded with its full output"
+        : piSpilledFullOutput !== undefined ? "truncated tool result offloaded with its full spilled output"
+        : "large final text result offloaded",
     });
     if (!event.isError) rememberOffloadedCall(event.toolName, input, offloaded.id);
     if (!event.isError && !compactEditAck) {
-      awaitingNextCall.set(ctx.cwd, (awaitingNextCall.get(ctx.cwd) ?? new Map<string, string>()).set(offloaded.id, event.toolName));
+      const pending = awaitingNextCall.get(ctx.cwd) ?? new Map<string, { tool: string; turn: number }>();
+      pending.set(offloaded.id, { tool: event.toolName, turn: turnSeq.get(ctx.cwd) ?? 0 });
+      awaitingNextCall.set(ctx.cwd, pending);
     }
     // Details are rendering/state data in native Pi and program data in Fabric.
     // Only content crosses the native model boundary; do not destroy details.
@@ -544,6 +624,8 @@ export default function contextEngineer(pi: ExtensionAPI): void {
         ...(textBlocks.length > 1 ? { ce_text_blocks: textBlocks.length } : {}),
         ...(fabricFullOutput !== undefined ? { ce_fabric_full_output: true } : {}),
         ...(incompleteFabricOutput ? { ce_fabric_output_incomplete: true } : {}),
+        ...(piSpilledFullOutput !== undefined ? { ce_spilled_full_output: true } : {}),
+        ...(incompletePiSpilledOutput ? { ce_spilled_output_incomplete: true } : {}),
         ...(event.isError ? { ce_error_compacted: true, ce_error_original_bytes: textBytes,
           ce_error_original_tokens: sourceTokens, ce_error_compacted_bytes: visibleBytes } : {}),
         ...(!event.isError && compactEditAck ? { ce_compacted_edit_ack: true } : {}),
@@ -557,11 +639,37 @@ export default function contextEngineer(pi: ExtensionAPI): void {
   // Thin wrappers around the store and handler functions in tools.ts,
   // callable directly or as extensions.* inside Fabric programs.
 
+  const toolMeta: Record<string, {
+    promptSnippet: string;
+    promptGuidelines?: string[];
+    annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean };
+    executionMode: "parallel" | "sequential";
+  }> = {
+    ctx_read: {
+      promptSnippet: "Read byte ranges, matching lines, Fabric sections, or JSON paths from an offloaded context handle",
+      promptGuidelines: ["When a tool result is offloaded to a handle, read slices from it with ctx_read instead of re-running the original call."],
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      executionMode: "parallel",
+    },
+    ctx_summarize: {
+      promptSnippet: "Deterministically summarize a stored handle or inline text (structural or code mode)",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      executionMode: "parallel",
+    },
+  };
+
   for (const def of ceTools) {
+    const meta = toolMeta[def.name];
     pi.registerTool({
       name: def.name,
       label: def.name,
       description: def.description,
+      ...(meta ? {
+        promptSnippet: meta.promptSnippet,
+        ...(meta.promptGuidelines ? { promptGuidelines: meta.promptGuidelines } : {}),
+        annotations: meta.annotations,
+        executionMode: meta.executionMode,
+      } : {}),
       parameters: Type.Object(
         Object.fromEntries(
           Object.entries(def.inputSchema.properties ?? {}).map(([k, v]) => {
@@ -574,6 +682,7 @@ export default function contextEngineer(pi: ExtensionAPI): void {
       async execute(_id, params, _signal, _onUpdate, execCtx) {
         const toolConfig = configFor(execCtx.cwd);
         const nested = fabricExecutions.isNestedToolResult(_id);
+        const nestedInCodemode = nested && fabricExecutions.rootToolName(_id) === "codemode";
         const toolCtx: ToolContext = {
           store: storeFor(execCtx.cwd, toolConfig),
           workspaceRoot: execCtx.cwd,
@@ -589,13 +698,16 @@ export default function contextEngineer(pi: ExtensionAPI): void {
           const result = await def.handler(params, toolCtx);
           if (isErrorResult(result)) throw new Error(JSON.stringify(result, null, 2));
           const resultRecord = result && typeof result === "object" ? result as Record<string, unknown> : undefined;
-          // ctx_read returns its selection as text: bare inside a program, under
-          // a locating header at the model boundary. Other helpers return JSON.
+          // ctx_read returns bare text inside Fabric (where details.result carries
+          // paging metadata), and text under a locating header with paging notes at
+          // the model boundary or inside Pi's built-in codemode (which exposes only
+          // text content for tools without an outputSchema).
           const read = def.name === "ctx_read" ? resultRecord : undefined;
           const handle = typeof (params as { id?: unknown }).id === "string" ? (params as { id: string }).id : undefined;
           if (nested && handle) fabricExecutions.noteHandleRead(_id, handle);
+          const bareProgramRead = Boolean(read && nested && !nestedInCodemode);
           const serialized = read
-            ? nested ? selectedText(read) : `${readHeader(read)}\n${String(read.content)}`
+            ? bareProgramRead ? selectedText(read) : `${readHeader(read)}\n${String(read.content)}`
             : typeof result === "string" ? result : JSON.stringify(result, null, 2);
           const sourceTokens = [resultRecord?.originalTokens, resultRecord?.totalTokens, resultRecord?.resultTokens]
             .find((value): value is number => typeof value === "number" && Number.isFinite(value));
@@ -619,8 +731,8 @@ export default function contextEngineer(pi: ExtensionAPI): void {
           const isOffloadHandle = !!maybeHandle && typeof maybeHandle.id === "string" && (typeof handleBytes === "number" || typeof handleTokens === "number" || typeof maybeHandle.preview === "string");
           return {
             content: [{ type: "text" as const, text: serialized }],
-            // The selected text is already .text inside a program; details carry the rest.
-            details: read && nested
+            // The selected text is already .text inside Fabric; details carry the rest.
+            details: bareProgramRead && read
               ? { tool: def.name, result: withoutContent(read) }
               : isOffloadHandle
                 ? {
@@ -650,6 +762,8 @@ export default function contextEngineer(pi: ExtensionAPI): void {
       "Offload a large result to disk storage and return a compact handle + preview. " +
       "Signature: { key, source, data } — data accepts text/content aliases, source defaults to 'manual'. " +
       "The data stays out of context. Use ctx_read to inspect slices later.",
+    promptSnippet: "Store a large text payload on disk and return a compact handle and preview",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     parameters: Type.Object({
       key: Type.String({ description: "Human-readable label for the data." }),
       source: Type.Optional(Type.String({ description: "What produced this data (e.g. 'grep', 'read', 'bash'). Default: 'manual'." })),
@@ -669,17 +783,22 @@ export default function contextEngineer(pi: ExtensionAPI): void {
         result = store.write(
           params.key as string,
           ((params.source as string) ?? "manual"),
-          payload
+          payload,
+          { skipPreview: true },
         );
       } catch (err) {
         telemetry.recordStorageFailure(execCtx.cwd, "ctx_offload", err);
         throw new Error(`ctx_offload failed: storage unavailable (${err instanceof Error ? err.message : String(err)}). The payload was not stored; nothing was hidden.`, { cause: err });
       }
+      const nested = fabricExecutions.isNestedToolResult(_id);
+      const surface: ReadSurface = nested
+        ? (fabricExecutions.rootToolName(_id) === "codemode" ? "codemode" : "fabric")
+        : "model";
       const visibleText = formatHandleText(result.id, result.bytes, result.estimatedTokens, payload,
         boundedNumber(cfg.offloadPreviewBytes, PREVIEW_BYTES, 256, 4096),
-        fabricExecutions.isNestedToolResult(_id) ? "fabric" : "model", result.contentType, false,
+        surface, result.contentType, false,
         seenNotices.has(noticeKey(execCtx.cwd, result.id)));
-      if (!fabricExecutions.isNestedToolResult(_id)) rememberNotice(execCtx.cwd, result.id);
+      if (!nested) rememberNotice(execCtx.cwd, result.id);
       const visibleBytes = Buffer.byteLength(visibleText, "utf8");
       telemetry.record(execCtx.cwd, {
         strategy: "WRITE",
@@ -715,8 +834,22 @@ export default function contextEngineer(pi: ExtensionAPI): void {
   // Observability commands
   // ================================================================
 
+  const CE_COMMAND_COMPLETIONS = [
+    { value: "status", label: "status", description: "Show savings in the current session" },
+    { value: "status --all", label: "status --all", description: "Show savings across all sessions in this workspace" },
+    { value: "trace", label: "trace", description: "Show recent telemetry events in the current session" },
+    { value: "trace --all", label: "trace --all", description: "Show recent telemetry events across all sessions" },
+    { value: "settings", label: "settings", description: "Show effective configuration and warnings" },
+    { value: "clear", label: "clear", description: "Clear telemetry for this workspace" },
+  ];
+
   pi.registerCommand("ce", {
     description: "Inspect Context Engineer policy, token savings, and settings",
+    getArgumentCompletions: (prefix) => {
+      const normalized = prefix.trim().toLowerCase();
+      const matches = CE_COMMAND_COMPLETIONS.filter((item) => item.value.startsWith(normalized));
+      return matches.length > 0 ? matches : null;
+    },
     handler: async (args, ctx) => {
       const parts = args.trim().split(/\s+/).filter(Boolean);
       const command = parts[0] ?? "status";
@@ -782,7 +915,7 @@ export default function contextEngineer(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", async () => {
     fabricExecutions.clear(); handleReadingCalls.clear(); offloadedCalls.clear();
-    seenNotices.clear(); turnExposure.clear(); awaitingNextCall.clear();
+    seenNotices.clear(); turnExposure.clear(); turnSeq.clear(); sawTurnStart.clear(); awaitingNextCall.clear();
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -791,6 +924,8 @@ export default function contextEngineer(pi: ExtensionAPI): void {
     offloadedCalls.clear();
     seenNotices.clear();
     turnExposure.clear();
+    turnSeq.clear();
+    sawTurnStart.clear();
     awaitingNextCall.clear();
     telemetry.setSessionId(ctx.sessionManager?.getSessionId?.());
     const cfg = configFor(ctx.cwd);

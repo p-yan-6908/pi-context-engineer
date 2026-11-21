@@ -93,14 +93,32 @@ export function enableFabricContextReadForChild(enabled: boolean): boolean {
 export const FABRIC_DEFAULT_MAX_OUTPUT_CHARS = 50_000;
 
 /**
+ * Parse a leading `// @options: {...}` line (used by Pi's built-in `codemode`
+ * and accepted by `fabric_exec`) for an explicit positive `max_output_tokens`.
+ */
+export function parseCodeOptionsMaxOutputTokens(code: unknown): number | undefined {
+  if (typeof code !== "string") return undefined;
+  const match = /^\s*\/\/\s*@options:\s*([^\r\n]*)/.exec(code);
+  if (!match) return undefined;
+  try {
+    const parsed = JSON.parse(match[1]) as unknown;
+    const value = asRecord(parsed)?.max_output_tokens;
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The output budget a fabric_exec call set itself, in Fabric's tokens of four
  * characters. Fabric folds `max_output_tokens` and an `// @options:` header
- * into `maxOutputTokens` before Pi validates the call; the alias is still
+ * into `maxOutputTokens` before Pi validates the call; both fallbacks are
  * read for hosts that hand over raw arguments.
  */
 export function fabricOutputBudgetTokens(input: Record<string, unknown>): number | undefined {
   const value = input.maxOutputTokens ?? input.max_output_tokens;
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  return parseCodeOptionsMaxOutputTokens(input.code ?? input.program);
 }
 
 /** Fabric's notice after a final output it truncated: the artifact holds every character. */
@@ -113,15 +131,24 @@ export function hasFabricFullOutputNotice(text: string): boolean {
   return FABRIC_FULL_OUTPUT_NOTICE.test(text);
 }
 
+function isUnderTempRoot(dir: string, tempRoot: string): boolean {
+  if (dir === tempRoot) return true;
+  try {
+    return dir === realpathSync(tempRoot);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The complete text behind a fabric_exec result that Fabric truncated, read
  * from its output artifact. Fabric marks that scratch directory for cleanup
  * as soon as it writes it, so this must run when the result arrives.
  *
  * The notice is program output, so only a regular file named output.txt in a
- * Fabric output scratch directory directly under the temp root, whose length
- * matches the notice, is accepted. Anything else returns undefined and the
- * visible text is stored as before.
+ * non-symlink Fabric output scratch directory directly under the temp root,
+ * whose length matches the notice, is accepted. Anything else returns
+ * undefined and the visible text is stored as before.
  */
 export function readFabricFullOutput(text: string, tempRoot = tmpdir()): string | undefined {
   const match = FABRIC_FULL_OUTPUT_NOTICE.exec(text);
@@ -131,11 +158,72 @@ export function readFabricFullOutput(text: string, tempRoot = tmpdir()): string 
   if (!isAbsolute(artifact) || resolve(artifact) !== artifact || basename(artifact) !== "output.txt" ||
     !basename(scratch).startsWith(FABRIC_OUTPUT_SCRATCH_PREFIX)) return undefined;
   try {
-    if (dirname(scratch) !== tempRoot && dirname(scratch) !== realpathSync(tempRoot)) return undefined;
+    if (!isUnderTempRoot(dirname(scratch), tempRoot)) return undefined;
+    if (!lstatSync(scratch).isDirectory()) return undefined;
     const stat = lstatSync(artifact);
     if (!stat.isFile() || stat.size > MAX_FABRIC_FULL_OUTPUT_BYTES) return undefined;
     const full = readFileSync(artifact, "utf8");
     return full.length === Number(chars) ? full : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const PI_BASH_SPILL_NAME = /^pi-(?:bash|powershell|output)-[0-9a-f]{16}\.log$/;
+const PI_CODEMODE_SPILL_NAME = /^pi-codemode-[0-9a-f]{16}\.txt$/;
+const PI_BASH_TRUNCATION_NOTICE = /\[Showing (?:last [^\r\n]+|lines \d+-\d+ of \d+[^\]]*)\. Full output: ([^\n\]]+)\]/;
+const PI_CODEMODE_TRUNCATION_NOTICE = /\[Full output: ([^\n\]]+) \(read with offset\/limit\)\]/;
+
+/** True when Pi's built-in bash, powershell, or codemode truncated its output to a temp file. */
+export function hasPiSpilledOutputNotice(
+  toolName: string,
+  text: string,
+  details?: Record<string, unknown>,
+): boolean {
+  if (toolName === "bash" || toolName === "powershell") {
+    const truncation = asRecord(details?.truncation);
+    return (truncation?.truncated === true && typeof details?.fullOutputPath === "string") ||
+      PI_BASH_TRUNCATION_NOTICE.test(text);
+  }
+  if (toolName === "codemode") {
+    return typeof details?.fullOutputPath === "string" || PI_CODEMODE_TRUNCATION_NOTICE.test(text);
+  }
+  return false;
+}
+
+/**
+ * Recover the complete spilled output file written by Pi's built-in `bash`,
+ * `powershell`, or `codemode` tool when it truncated a result. Only accepts
+ * a regular file matching Pi's output-file naming directly under the temp root.
+ */
+export function readPiSpilledFullOutput(
+  toolName: string,
+  text: string,
+  details?: Record<string, unknown>,
+  tempRoot = tmpdir(),
+): string | undefined {
+  let namePattern: RegExp;
+  let candidate: string | undefined;
+  if (toolName === "bash" || toolName === "powershell") {
+    namePattern = PI_BASH_SPILL_NAME;
+    candidate = typeof details?.fullOutputPath === "string"
+      ? details.fullOutputPath
+      : PI_BASH_TRUNCATION_NOTICE.exec(text)?.[1];
+  } else if (toolName === "codemode") {
+    namePattern = PI_CODEMODE_SPILL_NAME;
+    candidate = typeof details?.fullOutputPath === "string"
+      ? details.fullOutputPath
+      : PI_CODEMODE_TRUNCATION_NOTICE.exec(text)?.[1];
+  } else {
+    return undefined;
+  }
+  if (!candidate || !isAbsolute(candidate) || resolve(candidate) !== candidate) return undefined;
+  if (!namePattern.test(basename(candidate))) return undefined;
+  try {
+    if (!isUnderTempRoot(dirname(candidate), tempRoot)) return undefined;
+    const stat = lstatSync(candidate);
+    if (!stat.isFile() || stat.size > MAX_FABRIC_FULL_OUTPUT_BYTES) return undefined;
+    return readFileSync(candidate, "utf8");
   } catch {
     return undefined;
   }

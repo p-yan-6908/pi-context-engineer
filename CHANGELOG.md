@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
 
 Based on 62 recorded Pi sessions with Context Engineer active (12,476 model requests, 1.28 billion input tokens). Tool results make up about half of that input. An inline result is sent again with about 85 later requests before compaction, and each request carries about 103,000 tokens of context, so a needless request costs about as much as keeping 5 KB of result through those 85 requests.
 
 - A `fabric_exec` result that fits the call's own `maxOutputTokens` (or `max_output_tokens`) stays inline, as a Fovea result within its `maxTokens` already did and as Fabric's Claude Code host already decides. 37 offloaded results fit the budget their call had set, and the next call read 23 of them back. A result Fabric truncated did not fit, so it is still offloaded with its full output; the turn budget still applies.
 - A program that reads handles and overflows again is told the `maxOutputTokens` that keeps a result that size inline, when Fabric's 50,000-character cap allows it. Since 0.8.0 let a program read 512 KB at once, 16 of 67 offloads were such re-offloads, against about 6% before, and the notice said to filter without naming a size.
 - Telemetry records whether the model's next call read an offloaded handle, by naming it or with `ctx_read`, and `/ce status` reports the rate. A lower threshold or a smaller preview pays only while that rate stays low. Since 0.8.0 the next call read 36 of 67 offloads, 32 of them through a section the preview listed.
+- Supports Pi 1.6's built-in `codemode` tool (`// @options: {"max_output_tokens": ...}` budgets, `tools.ctx_read` notices, 512 KB nested reads that retain headers/paging offsets for text-only `codemode` callers, and spilled full-output recovery for `bash`, `powershell`, and `codemode`). Adds Pi 1.6 tool metadata (`annotations`, `promptSnippet`, `promptGuidelines`, `executionMode`) and `/ce` argument completions, and updates dev tests to Pi 1.6.
+- Fixes secret redaction in model-facing offload previews and compacted error output, deduplicated handle TTL refresh, quoted/escaped `jsonPath` keys (e.g. brackets and escaped quotes), trailing-dot `$.` rejection, `readQuery` leading-context isolation across `maxMatches` pages, `readSection` zero-length reads, CRLF outline `readFrom` offsets, `ctx_summarize` `mode` handling/1-line text/enum schema/self-capping, same-turn tool batch follow-up attribution, symlinked Fabric scratch directory checks, copyable `offset=` in capped `ctx_read` footers, and `telemetry.largest` on 0-prevention sessions.
+- Optimizes store and telemetry I/O: O(1) size check + atomic rename trim in telemetry, single-pass store writes without duplicate preview rendering, lock-free blob scanning via an opened descriptor, dead-PID lock recovery, strict TypeScript checking via `tsconfig.json`, and exclusion of test/benchmark scripts from the published npm tarball.
 
 ### Claude Code
 

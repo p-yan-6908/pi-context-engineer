@@ -188,6 +188,7 @@ function capContent<T extends {
   content: string;
   truncated: boolean;
   bytesRead: number;
+  section?: string;
   offset?: number;
   nextOffset?: number;
   matchedLines?: number[];
@@ -219,18 +220,20 @@ function capContent<T extends {
   // Ranged content starts with the payload and may end with the store's paging
   // note. Search results use the entire formatted content as their source.
   const sourceBytes = isRange ? Math.min(result.bytesRead, source.length) : source.length;
-  const capNote = `\n... [ctx_read output capped to stay out of the offload path — ${hint}]`;
+  const staticNote = `\n... [ctx_read output capped to stay out of the offload path — ${hint}]`;
 
   const candidate = (bytes: number): T => {
     const prefix = utf8SafePrefix(source.toString("utf8"), bytes);
     const visibleBytes = Buffer.byteLength(prefix, "utf8");
+    const nextOffset = isRange ? (result.offset ?? 0) + visibleBytes : undefined;
+    const capNote = isRange
+      ? `\n... [ctx_read output capped to stay out of the offload path — use ctx_read with ${result.section !== undefined ? "section and " : ""}offset=${nextOffset} to continue]`
+      : staticNote;
     return {
       ...normalized,
       content: prefix + capNote,
       bytesRead: isRange ? visibleBytes : Buffer.byteLength(prefix + capNote, "utf8"),
-      ...(isRange
-        ? { nextOffset: (result.offset ?? 0) + visibleBytes }
-        : {}),
+      ...(nextOffset !== undefined ? { nextOffset } : {}),
       truncated: true,
     };
   };
@@ -290,22 +293,32 @@ const ctxSummarize: ToolDef = {
       return { error: "Provide either id (stored payload) or text (inline).", code: "missing_id_or_text", isError: true as const };
     }
 
+    // Keep model-boundary summaries under the offload threshold so summarizing
+    // a handle never produces another handle.
+    const prettyMaxBytes = ctx.maxReturnBytes !== undefined
+      ? Math.max(256, ctx.maxReturnBytes - 256)
+      : undefined;
+    const effectiveMaxTokens = prettyMaxBytes !== undefined
+      ? Math.min(maxTokens, Math.max(MIN_SUMMARY_TOKENS, Math.floor(prettyMaxBytes / 4)))
+      : maxTokens;
+
     if (storedId) {
       const prefix = readStoredPrefix(ctx.store, storedId, SUMMARIZE_STORED_CAP_BYTES);
       if (prefix.error) return { error: prefix.error, code: "stored_read_failed", source, isError: true as const };
       data = prefix.data;
-      const summary = summarizeText(data ?? "", maxTokens, mode, source) as Record<string, unknown>;
-      if (prefix.truncated) {
-        return {
-          ...summary,
-          inputTruncated: true,
-          totalBytes: prefix.totalBytes,
-          note: `Stored payload truncated to first ${SUMMARIZE_STORED_CAP_BYTES} bytes of ${prefix.totalBytes}; use ctx_read with offset to page through the rest.`,
-        };
-      }
-      return summary;
+      const summary = summarizeText(data ?? "", effectiveMaxTokens, mode, source) as Record<string, unknown>;
+      const enriched = prefix.truncated
+        ? {
+            ...summary,
+            inputTruncated: true,
+            totalBytes: prefix.totalBytes,
+            note: `Stored payload truncated to first ${SUMMARIZE_STORED_CAP_BYTES} bytes of ${prefix.totalBytes}; use ctx_read with offset to page through the rest.`,
+          }
+        : summary;
+      return prettyMaxBytes !== undefined ? capSummaryToBytes(enriched, prettyMaxBytes, true) : enriched;
     }
-    return summarizeText(data ?? "", maxTokens, mode, source);
+    const summary = summarizeText(data ?? "", effectiveMaxTokens, mode, source);
+    return prettyMaxBytes !== undefined ? capSummaryToBytes(summary, prettyMaxBytes, true) : summary;
   },
 };
 
@@ -365,33 +378,40 @@ function capText(text: string, maxBytes: number): string {
 }
 
 function capSummary(summary: unknown, maxTokens: number): unknown {
-  const maxBytes = Math.max(256, maxTokens * 4);
-  const serialized = JSON.stringify(summary);
-  if (Buffer.byteLength(serialized, "utf8") <= maxBytes) return summary;
+  return capSummaryToBytes(summary, Math.max(256, maxTokens * 4), false);
+}
+
+function capSummaryToBytes(summary: unknown, maxBytes: number, pretty: boolean): unknown {
+  const encode = (value: unknown): string => pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value);
+  if (Buffer.byteLength(encode(summary), "utf8") <= maxBytes) return summary;
   const record = summary && typeof summary === "object" ? summary as Record<string, unknown> : {};
   const compact: Record<string, unknown> = {};
-  for (const key of ["source", "mode", "kind", "originalTokens", "lines", "keys", "length"]) {
+  for (const key of ["source", "mode", "kind", "originalTokens", "lines", "keys", "length", "inputTruncated", "totalBytes"]) {
     if (key in record) compact[key] = record[key];
   }
   compact.truncated = true;
-  for (const key of ["imports", "signatures", "head", "tail", "sample", "summary"]) {
+  for (const key of ["note", "imports", "signatures", "head", "tail", "sample", "summary"]) {
     if (!(key in record)) continue;
-    const used = Buffer.byteLength(JSON.stringify(compact), "utf8");
+    const used = Buffer.byteLength(encode(compact), "utf8");
     const remaining = maxBytes - used - 32;
     if (remaining < 80) break;
     const value = record[key];
     if (typeof value === "string") compact[key] = capText(value, Math.floor(remaining * 0.72));
     else if (Array.isArray(value)) compact[key] = value.slice(0, 5).map((item) => typeof item === "string" ? capText(item, 160) : item);
     else if (value && typeof value === "object") compact[key] = Object.fromEntries(Object.entries(value).slice(0, 12));
-    if (Buffer.byteLength(JSON.stringify(compact), "utf8") > maxBytes) delete compact[key];
+    if (Buffer.byteLength(encode(compact), "utf8") > maxBytes) delete compact[key];
   }
   return compact;
 }
 
+const CODE_IMPORT_LINE = /^(?:import\b|from\s+\S+\s+import\b|require\(|#include\b|using\b|use\s+[A-Za-z0-9_:\s{}*,]+;|package\s+\S+)/;
+const CODE_SIGNATURE_LINE = /^(?:export\s+|pub(?:\([^)]*\))?\s+|public\s+|private\s+|protected\s+|static\s+|async\s+)*(?:function\b|def\b|fn\b|func\b|class\b|struct\b|enum\b|trait\b|impl\b|interface\b|type\s+[A-Za-z_]|const\s+[A-Za-z_]|let\s+[A-Za-z_]|var\s+[A-Za-z_])/;
+
 function structuralSummary(data: string, source: string, maxTokens: number, mode: "structural" | "code" = "structural"): unknown {
   const trimmed = data.trim();
-  const totalTokens = Math.ceil(trimmed.length / 4);
-  const lines = trimmed.split("\n");
+  const totalBytes = Buffer.byteLength(trimmed, "utf8");
+  const totalTokens = Math.ceil(totalBytes / 4);
+  const lines = trimmed.length === 0 ? [] : trimmed.split("\n");
   const result: Record<string, unknown> = {
     source,
     mode,
@@ -399,30 +419,25 @@ function structuralSummary(data: string, source: string, maxTokens: number, mode
     lines: lines.length,
   };
 
-  // Try JSON structural extraction
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    parsed = null;
+  if (mode !== "code") {
+    // Try JSON structural extraction in structural mode.
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      parsed = null;
+    }
+
+    if (parsed !== null) {
+      return jsonSummary(parsed, result, maxTokens);
+    }
   }
 
-  if (parsed !== null) {
-    return jsonSummary(parsed, result, maxTokens);
-  }
-
-  // Text/code structural extraction
   const budgetChars = maxTokens * 4;
 
-  // Detect code: has import/require/function/def/class patterns
-  const isCode = /^(import |from |require\(|function |def |class |const |export |interface )/m.test(trimmed);
-
-  if (isCode) {
-    // Extract: imports, function/class signatures, first/last N lines
-    const imports = lines.filter((l) => /^(import |from |require\(|#include)/.test(l.trim())).slice(0, 20);
-    const signatures = lines.filter((l) =>
-      /^(export )?(async )?(function |def |class |interface |const |let |var )/.test(l.trim())
-    ).slice(0, 30);
+  if (mode === "code") {
+    const imports = lines.filter((l) => CODE_IMPORT_LINE.test(l.trim())).slice(0, 20);
+    const signatures = lines.filter((l) => CODE_SIGNATURE_LINE.test(l.trim())).slice(0, 30);
 
     const budget = budgetChars;
     let used = 0;
@@ -450,8 +465,17 @@ function structuralSummary(data: string, source: string, maxTokens: number, mode
     };
   }
 
-  // Plain text: first N + last N lines
-  const headCount = Math.min(Math.floor(lines.length / 2), Math.floor(budgetChars / 80));
+  // Plain text structural extraction: first N + last N lines.
+  if (lines.length <= 1) {
+    return {
+      ...result,
+      kind: "text",
+      head: capText(trimmed, budgetChars),
+      tail: "",
+      truncated: totalTokens > maxTokens,
+    };
+  }
+  const headCount = Math.max(1, Math.min(Math.floor(lines.length / 2), Math.floor(budgetChars / 80)));
   const head = lines.slice(0, headCount).join("\n");
   const tail = lines.slice(-headCount).join("\n");
 
@@ -483,11 +507,12 @@ function jsonSummary(parsed: unknown, base: Record<string, unknown>, maxTokens: 
     const summary: Record<string, unknown> = {};
     let used = 0;
 
-    for (const key of keys) {
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
       const val = (parsed as Record<string, unknown>)[key];
       if (used > budgetChars) {
-        summary[key] = `[truncated — use ctx_read to inspect]`;
-        continue;
+        summary["..."] = `${keys.length - i} more key(s) omitted — use ctx_read to inspect`;
+        break;
       }
 
       if (Array.isArray(val)) {
