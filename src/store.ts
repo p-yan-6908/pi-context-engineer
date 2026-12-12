@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { fabricSection, fabricSectionNames, inferContentType, structuralPreview, type PreviewContentType } from "./preview.js";
+import { analyzePayload, buildPreview, fabricSections, inferContentType, type AnalyzedPayload, type PreviewContentType } from "./preview.js";
 
 export const DEFAULT_CONTEXT_STORE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_CONTEXT_STORE_BYTES = 500_000_000;
@@ -279,6 +279,7 @@ export class ContextStore {
       let entries = this.loadAll();
       const now = new Date().toISOString();
       const existingByHash = entries.find((entry) => entry.contentHash === contentHash && !this.isExpired(entry) && this.hasUsableBlob(entry));
+      const previewSource = writeOptions.skipPreview ? undefined : analyzePayload(data, existingByHash?.contentType ?? writeOptions.contentType);
       const entry: StoreMetadata = existingByHash ?? {
         id: this.makeId(key, contentHash),
         key,
@@ -287,7 +288,7 @@ export class ContextStore {
         lastAccessed: now,
         source,
         contentHash,
-        contentType: writeOptions.contentType ?? inferContentType(data),
+        contentType: writeOptions.contentType ?? previewSource?.contentType ?? inferContentType(data),
         bytes,
         estimatedTokens: estimateTokens(bytes),
         blobPath: contentHash,
@@ -298,7 +299,7 @@ export class ContextStore {
             : {}),
       };
 
-      const handle = this.handleResult(entry, data, writeOptions.skipPreview === true);
+      const handle = this.handleResult(entry, previewSource);
       if (!admit(handle)) return undefined;
       const beforeClean = entries.length;
       entries = this.filterCleanEntries(entries);
@@ -693,15 +694,15 @@ export class ContextStore {
 
   private readSection(entry: StoreMetadata, data: string, opts: ReadOptions): ReadResult {
     const section = opts.section ?? "";
-    const names = fabricSectionNames(data);
-    const selected = names ? fabricSection(data, section) : undefined;
+    const sections = fabricSections(data)?.sections;
+    const selected = sections?.find((part) => part.name === section);
     if (!selected) {
       return {
         ...this.baseResult(entry),
         section,
         ok: false,
-        content: names
-          ? `Error: stored result "${entry.id}" has no section ${JSON.stringify(section)}; available: ${names.slice(0, 24).map((name) => JSON.stringify(name)).join(", ")}.`
+        content: sections
+          ? `Error: stored result "${entry.id}" has no section ${JSON.stringify(section)}; available: ${sections.slice(0, 24).map(({ name }) => JSON.stringify(name)).join(", ")}.`
           : `Error: stored result "${entry.id}" is not a Fabric sectioned result or has ambiguous section boundaries; use query or offset/length.`,
         bytesRead: 0,
         truncated: false,
@@ -973,10 +974,10 @@ export class ContextStore {
     return options.ttlMs !== undefined && options.ttlMs > 0 && anchor + options.ttlMs <= Date.now();
   }
 
-  private handleResult(entry: StoreMetadata, data: string, skipPreview = false): StoreHandle {
+  private handleResult(entry: StoreMetadata, previewSource?: AnalyzedPayload): StoreHandle {
     let preview = "";
-    if (!skipPreview) {
-      const rendered = redactSecrets(structuralPreview(data, DEFAULT_PREVIEW_BYTES, entry.contentType));
+    if (previewSource) {
+      const rendered = redactSecrets(buildPreview(previewSource, DEFAULT_PREVIEW_BYTES).text);
       preview = entry.bytes > DEFAULT_PREVIEW_BYTES ? rendered + "\n... [truncated, use ctx_read to inspect]" : rendered;
     }
     return {

@@ -17,7 +17,8 @@ function isContinuationByte(value: number | undefined): boolean {
 }
 
 function utf8Prefix(data: string, maxBytes: number): string {
-  const buffer = Buffer.from(data, "utf8");
+  // A prefix of N bytes never needs more than N UTF-16 units plus a possible low surrogate.
+  const buffer = Buffer.from(data.slice(0, maxBytes + 1), "utf8");
   let end = Math.max(0, Math.min(buffer.length, Math.floor(maxBytes)));
   while (end > 0 && isContinuationByte(buffer[end])) end--;
   return buffer.subarray(0, end).toString("utf8");
@@ -31,17 +32,32 @@ function fitUtf8(data: string, maxBytes: number): string {
   return utf8Prefix(data, Math.max(0, limit - Buffer.byteLength(suffix, "utf8"))) + suffix;
 }
 
-export function inferContentType(data: string): PreviewContentType {
+/** Per-result inspection, never cached across calls or retained in the store. */
+export type AnalyzedPayload =
+  | { data: string; contentType: "json"; json: unknown }
+  | { data: string; contentType: "code" | "text" | "unknown"; fabric?: FabricSections };
+
+function classifyPayload(data: string, hint?: PreviewContentType): AnalyzedPayload {
   const trimmed = data.trim();
-  if (!trimmed) return "unknown";
-  try {
-    JSON.parse(trimmed);
-    return "json";
-  } catch {
-    return /^(?:import |export |from |const |let |var |function |class |interface |def |package )/m.test(trimmed)
-      ? "code"
-      : "text";
+  // Reject impossible JSON starts without throwing on ordinary logs and code.
+  if (hint !== "text" && hint !== "code" && /^(?:[\[{"\d-]|true$|false$|null$)/.test(trimmed)) {
+    try {
+      return { data, contentType: "json", json: JSON.parse(trimmed) };
+    } catch { /* Malformed JSON or a stale hint: fall back to text. */ }
   }
+  const contentType = hint === "text" || hint === "code" ? hint : !trimmed ? "unknown"
+    : /^(?:import |export |from |const |let |var |function |class |interface |def |package )/m.test(trimmed) ? "code" : "text";
+  return { data, contentType };
+}
+
+export function inferContentType(data: string): PreviewContentType {
+  return classifyPayload(data).contentType;
+}
+
+export function analyzePayload(data: string, hint?: PreviewContentType): AnalyzedPayload {
+  const payload = classifyPayload(data, hint);
+  if (payload.contentType !== "json") payload.fabric = fabricSections(data);
+  return payload;
 }
 
 /** A preview and, when it shows a prefix, the first payload byte it leaves out. */
@@ -63,6 +79,28 @@ function clipLine(line: string, maxChars = PREVIEW_LINE_CHARS): string {
   // Never split a surrogate pair; a lone surrogate encodes as U+FFFD.
   const end = /[\ud800-\udbff]/.test(line[maxChars - 1]) ? maxChars - 1 : maxChars;
   return `${line.slice(0, end)}…`;
+}
+
+/** Fold only exact runs within an already selected sample. Never infer equality
+ * from clipped lines, or move the byte offset used to resume the original. */
+function foldSample(lines: string[]): string[] {
+  const result: string[] = [];
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i];
+    let next = i + 1;
+    while (next < lines.length && lines[next] === line) next++;
+    const count = next - i;
+    if (count > 1 && line.trim() && !line.endsWith("…")) {
+      const note = ` [repeated ${count}×]`;
+      if (Buffer.byteLength(note) < (count - 1) * (Buffer.byteLength(line) + 1)) {
+        result.push(line.endsWith("\r") ? line.slice(0, -1) + note + "\r" : line + note);
+        i = next;
+        continue;
+      }
+    }
+    while (i < next) result.push(lines[i++]);
+  }
+  return result;
 }
 
 /** UTF-8 bytes of lines joined with newlines. */
@@ -138,45 +176,61 @@ function previewPriority(value: unknown): number {
     (typeof v !== "object" && (typeof v !== "string" || v.length <= 240))) ? 1 : 3;
 }
 
+const MAX_JSON_FIELDS = 40;
+
 function jsonStructuralPreview(value: unknown): string {
-  const label = Array.isArray(value) ? `JSON array (${value.length} items)`
-    : value && typeof value === "object" ? `JSON object (${Object.keys(value).length} keys)`
-    : `JSON scalar: ${valueShape(value)}`;
-  const lines = [label, "Selected fields (not a complete value):"];
-  const pending = [{ entry: value, path: "$", depth: 0 }];
+  if (value === null || typeof value !== "object") return `JSON scalar: ${valueShape(value)}`;
+  const lines: string[] = [];
+  const pending: Array<{ entry: unknown; path: string; depth: number; priority: number }> = [
+    { entry: value, path: "$", depth: 0, priority: 0 },
+  ];
   let visited = 0;
   while (pending.length && visited++ < 120) {
-    pending.sort((a, b) => previewPriority(a.entry) - previewPriority(b.entry) || a.depth - b.depth);
+    pending.sort((a, b) => a.priority - b.priority || a.depth - b.depth);
     const { entry, path, depth } = pending.shift()!;
     if (entry === null || typeof entry !== "object" || depth >= 4) {
       lines.push(`- ${path}: ${valueShape(entry)}`);
       continue;
     }
-    let children: Array<[string, unknown]>;
     if (Array.isArray(entry)) {
-      lines.push(`- ${path}: Array(${entry.length})`);
+      lines.push(depth ? `- ${path}: Array(${entry.length})` : `JSON array (${entry.length} items); selected fields:`);
       const indices = entry.length <= 12 ? entry.map((_, i) => i) : [0, entry.length - 1];
-      children = indices.map((i) => [`${path}[${i}]`, entry[i]]);
-    } else {
-      const keys = Object.keys(entry);
-      lines.push(`- ${path}: Object(${keys.length} keys)`);
-      children = keys.map((key) => [
-        /^[A-Za-z_$][\w$-]*$/.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`,
-        (entry as Record<string, unknown>)[key],
-      ]);
+      for (const i of indices) {
+        pending.push({ entry: entry[i], path: `${path}[${i}]`, depth: depth + 1, priority: previewPriority(entry[i]) });
+      }
+      continue;
     }
-    // Short actionable siblings come before bulky schemas, logs, diffs and arrays.
-    children.sort((a, b) => previewPriority(a[1]) - previewPriority(b[1]));
-    for (const [childPath, child] of children.slice(0, 40)) pending.push({ entry: child, path: childPath, depth: depth + 1 });
-    if (children.length > 40) lines.push(`- ${path}: … ${children.length - 40} more fields`);
+    const fields = entry as Record<string, unknown>;
+    const keys = Object.keys(fields);
+    lines.push(depth ? `- ${path}: Object(${keys.length} keys)` : `JSON object (${keys.length} keys); selected fields:`);
+    // Stable priority order without sorting or constructing paths for a wide object.
+    // Once 40 top-priority fields are seen, later keys cannot change the sample.
+    const buckets: string[][] = [[], [], [], [], [], []];
+    for (const key of keys) {
+      const bucket = buckets[previewPriority(fields[key])];
+      if (bucket.length < MAX_JSON_FIELDS) bucket.push(key);
+      if (buckets[0].length === MAX_JSON_FIELDS) break;
+    }
+    let added = 0;
+    for (const [priority, bucket] of buckets.entries()) {
+      for (const key of bucket) {
+        if (added === MAX_JSON_FIELDS) break;
+        const childPath = /^[A-Za-z_$][\w$-]*$/.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`;
+        pending.push({ entry: fields[key], path: childPath, depth: depth + 1, priority });
+        added++;
+      }
+    }
+    if (keys.length > added) lines.push(`- ${path}: … ${keys.length - added} more fields`);
   }
   return lines.join("\n");
 }
 
 export interface FabricSection { name: string; chars: number; text: string }
+interface FabricSections { outline: string; sections: FabricSection[] }
 
 /** Recognize Fabric's sectioned text format, not arbitrary YAML or execution metadata. */
-function fabricSections(data: string): { outline: string; sections: FabricSection[] } | undefined {
+export function fabricSections(data: string): FabricSections | undefined {
+  if (!data.includes('"<multi-line string, see section: ')) return undefined;
   const headers = [...data.matchAll(/^--- (.+?) \((\d+) chars\) ---\r?$/gm)];
   if (headers.length === 0) return undefined;
   const outline = data.slice(0, headers[0].index);
@@ -240,9 +294,7 @@ export function fabricSection(data: string, name: string): FabricSection | undef
   return fabricSections(data)?.sections.find((section) => section.name === name);
 }
 
-function fabricSectionPreview(data: string, limit: number): string | undefined {
-  const parsed = fabricSections(data);
-  if (!parsed) return undefined;
+function fabricSectionPreview(parsed: FabricSections, limit: number): string {
   // Pointer lines only repeat section names, which the section heads carry.
   const candidates = parsed.outline.split(/\r?\n/).map((line, i) => ({ line, number: i + 1 }))
     .filter(({ line }) => line.trim() && line.length <= 240 && !line.includes('"<multi-line string, see section: '));
@@ -262,7 +314,7 @@ function fabricSectionPreview(data: string, limit: number): string | undefined {
   const heads = shown.map((section) => section.text.split(/\r?\n/, MAX_HEAD_LINES * 4)
     .filter((line) => line.trim()).slice(0, MAX_HEAD_LINES).map((line) => clipLine(line)));
   const counts = fillRoundRobin(byteLines([...fixed, ...titles, ...more]), heads, limit);
-  const text = [...fixed, ...shown.flatMap((_, i) => [titles[i], ...heads[i].slice(0, counts[i])]), ...more].join("\n");
+  const text = [...fixed, ...shown.flatMap((_, i) => [titles[i], ...foldSample(heads[i].slice(0, counts[i]))]), ...more].join("\n");
   return fitUtf8(text, limit);
 }
 
@@ -297,17 +349,22 @@ const GREP_ROW = /^([^\s:][^:]*?):\d+[:-]/;
  * appearance, so outer structure wins when inner headings would crowd it out.
  */
 function outlineParts(data: string, totalBytes: number, contentType: PreviewContentType, maxParts: number): OutlinePart[] | undefined {
+  // Neither headerFamily nor GREP_ROW can match without one of these markers.
+  // Avoid splitting a long unstructured log into thousands of unused rows.
+  if (!/^(?:[=#*~-]|diff --git )|:\d+[:-]/m.test(data.slice(0, OUTLINE_SCAN_BYTES))) return undefined;
   const scanned = totalBytes > OUTLINE_SCAN_BYTES ? utf8Prefix(data, OUTLINE_SCAN_BYTES) : data;
   const rows: OutlineRow[] = [];
-  let offset = 0;
+  let offset = 0, filled = 0, grepRows = 0;
   for (const line of scanned.split("\n")) {
     const byteLength = Buffer.byteLength(line, "utf8") + 1;
-    rows.push({ line: line.endsWith("\r") ? line.slice(0, -1) : line, offset, byteLength });
+    const text = line.endsWith("\r") ? line.slice(0, -1) : line;
+    rows.push({ line: text, offset, byteLength });
+    if (text.trim()) filled++;
+    if (GREP_ROW.test(text)) grepRows++;
     offset += byteLength;
   }
-  const filled = rows.filter((row) => row.line.trim()).length;
   const parts: OutlinePart[] = [];
-  if (filled >= 4 && rows.filter((row) => GREP_ROW.test(row.line)).length >= filled * 0.6) {
+  if (filled >= 4 && grepRows >= filled * 0.6) {
     for (const row of rows) {
       const file = GREP_ROW.exec(row.line)?.[1];
       const current = parts.at(-1);
@@ -318,12 +375,17 @@ function outlineParts(data: string, totalBytes: number, contentType: PreviewCont
     const families = new Map<string, number[]>();
     rows.forEach((row, index) => {
       const family = headerFamily(row.line, contentType !== "code");
-      if (family) families.set(family, [...(families.get(family) ?? []), index]);
+      if (!family) return;
+      const indices = families.get(family);
+      if (indices) indices.push(index);
+      else families.set(family, [index]);
     });
     const headers: number[] = [];
-    for (const indices of [...families.values()].filter((indices) => indices.length >= 2).sort((a, b) => a[0] - b[0])) {
+    // Map iteration is already in order of first appearance.
+    for (const indices of families.values()) {
+      if (indices.length < 2) continue;
       if (headers.length > 0 && headers.length + indices.length > maxParts) break;
-      headers.push(...indices);
+      for (const index of indices) headers.push(index);
     }
     headers.sort((a, b) => a - b);
     if (headers.length > 0 && rows.slice(0, headers[0]).some((row) => row.line.trim())) {
@@ -349,9 +411,21 @@ function outlinePreview(data: string, limit: number, contentType: PreviewContent
   if (!parts) return undefined;
   const scanned = totalBytes > OUTLINE_SCAN_BYTES ? ` in the first ${OUTLINE_SCAN_BYTES} bytes` : "";
   const title = `${contentType === "code" ? "Code" : "Text"} outline, ${parts.length} parts${scanned} of ${totalBytes} bytes; each offset starts a ctx_read range:`;
-  const labels = parts.map((part) => `${clipLine(part.label)}  [offset ${part.offset}, ${part.end - part.offset} bytes]`);
+  const moreLine = (shown: number): string[] =>
+    shown < parts.length ? [`... ${parts.length - shown} more parts, the next at offset ${parts[shown].offset}`] : [];
+  // Stop as soon as the labels alone fill the budget. Fitting the overflow note
+  // can remove a few more labels, but never requires rendering the hidden parts.
+  const labels: string[] = [];
+  let used = Buffer.byteLength(title);
+  for (const part of parts) {
+    const label = `${clipLine(part.label)}  [offset ${part.offset}, ${part.end - part.offset} bytes]`;
+    used += Buffer.byteLength(label) + 1;
+    if (used > limit && labels.length) break;
+    labels.push(label);
+  }
+  while (labels.length > 1 && byteLines([title, ...labels, ...moreLine(labels.length)]) > limit) labels.pop();
   // Shown rows per part; a clipped row ends its part's list and is re-read in full.
-  const heads = parts.map((part) => {
+  const heads = parts.slice(0, labels.length).map((part) => {
     const rows: Array<{ text: string; end: number }> = [];
     for (const row of part.rows) {
       if (rows.length >= MAX_HEAD_LINES) break;
@@ -362,32 +436,26 @@ function outlinePreview(data: string, limit: number, contentType: PreviewContent
     }
     return rows;
   });
-  let shownParts = parts.length;
-  const moreLine = (shown: number): string[] =>
-    shown < parts.length ? [`... ${parts.length - shown} more parts, the next at offset ${parts[shown].offset}`] : [];
-  // When even the labels overflow, list as many as fit.
-  while (shownParts > 1 && byteLines([title, ...labels.slice(0, shownParts), ...moreLine(shownParts)]) > limit) shownParts--;
   const counts = fillRoundRobin(
-    byteLines([title, ...labels.slice(0, shownParts), ...moreLine(shownParts)]),
-    heads.slice(0, shownParts).map((rows) => rows.map((row) => row.text)),
+    byteLines([title, ...labels, ...moreLine(labels.length)]),
+    heads.map((rows) => rows.map((row) => row.text)),
     limit,
   );
   let readFrom: number | undefined;
-  for (let i = 0; i < shownParts && readFrom === undefined; i++) {
+  for (let i = 0; i < labels.length && readFrom === undefined; i++) {
     const shownEnd = Math.min(parts[i].end, counts[i] ? heads[i][counts[i] - 1].end : parts[i].offset + parts[i].headerBytes);
     if (shownEnd < parts[i].end) readFrom = shownEnd;
   }
   const text = [
     title,
-    ...labels.slice(0, shownParts).flatMap((label, i) => [label, ...heads[i].slice(0, counts[i]).map((row) => row.text)]),
-    ...moreLine(shownParts),
+    ...labels.flatMap((label, i) => [label, ...foldSample(heads[i].slice(0, counts[i]).map((row) => row.text))]),
+    ...moreLine(labels.length),
   ].join("\n");
   return { text: fitUtf8(text, limit), ...(readFrom !== undefined ? { readFrom } : {}) };
 }
 
 /** The payload's first and last lines, with the byte ranges shown and omitted. */
 function headTailPreview(data: string, limit: number, contentType: PreviewContentType, totalBytes: number): Preview {
-  const buffer = Buffer.from(data, "utf8");
   const label = contentType === "code" ? "Code" : "Text";
   const describe = (headEnd: number, tailStart: number): string =>
     `${label} preview, bytes 0-${headEnd} and ${tailStart}-${totalBytes} of ${totalBytes}:\n`;
@@ -395,23 +463,30 @@ function headTailPreview(data: string, limit: number, contentType: PreviewConten
   const available = Math.max(0, limit - Buffer.byteLength(describe(totalBytes, totalBytes) + "\n" + marker(totalBytes, totalBytes), "utf8"));
   // Cut at line ends when one is near, so a range read resumes at a line start.
   let headEnd = Math.floor(available * 0.62);
-  const lastBreak = headEnd > 0 ? buffer.lastIndexOf(0x0a, headEnd - 1) : -1;
+  // Only encode the ends we can show. The extra code unit covers a split surrogate.
+  const prefix = Buffer.from(data.slice(0, headEnd + 1));
+  const lastBreak = headEnd > 0 ? prefix.lastIndexOf(0x0a, headEnd - 1) : -1;
   if (lastBreak >= 0 && lastBreak + 1 >= headEnd * 0.7) headEnd = lastBreak + 1;
-  else while (headEnd > 0 && isContinuationByte(buffer[headEnd])) headEnd--;
+  else while (headEnd > 0 && isContinuationByte(prefix[headEnd])) headEnd--;
   const tailBudget = Math.max(0, available - headEnd);
-  let tailStart = totalBytes - tailBudget;
-  const firstBreak = buffer.indexOf(0x0a, tailStart);
-  if (firstBreak >= 0 && firstBreak + 1 - tailStart <= tailBudget * 0.3) tailStart = firstBreak + 1;
-  else while (tailStart < totalBytes && isContinuationByte(buffer[tailStart])) tailStart++;
-  tailStart = Math.max(headEnd, tailStart);
-  const head = buffer.subarray(0, headEnd).toString("utf8");
-  const text = describe(headEnd, tailStart) + head + (head.endsWith("\n") ? "" : "\n") +
-    marker(headEnd, tailStart) + buffer.subarray(tailStart).toString("utf8");
+  const suffix = Buffer.from(data.slice(-tailBudget - 1));
+  let start = suffix.length - tailBudget;
+  const firstBreak = suffix.indexOf(0x0a, start);
+  if (firstBreak >= 0 && firstBreak + 1 - start <= tailBudget * 0.3) start = firstBreak + 1;
+  else while (start < suffix.length && isContinuationByte(suffix[start])) start++;
+  const tailStart = totalBytes - (suffix.length - start);
+  // Do not count partial lines on either side of the omitted region as repeats.
+  const head = prefix.subarray(0, headEnd).toString("utf8").split("\n");
+  const tail = suffix.subarray(start).toString("utf8").split("\n");
+  const last = head.pop()!;
+  const first = suffix[start - 1] === 0x0a ? [] : [tail.shift()!];
+  const text = describe(headEnd, tailStart) + [...foldSample(head), last].join("\n") + (last ? "\n" : "") +
+    marker(headEnd, tailStart) + [...first, ...foldSample(tail)].join("\n");
   return { text: fitUtf8(text, limit), readFrom: headEnd };
 }
 
 /** Only successful edit envelopes qualify; arbitrary diffs and failed operations do not. */
-export function isVerboseEditAcknowledgement(data: string): boolean {
+export function isVerboseEditAcknowledgement(input: string | AnalyzedPayload): boolean {
   const isAck = (value: unknown): boolean => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return false;
     const record = value as Record<string, unknown>;
@@ -420,16 +495,16 @@ export function isVerboseEditAcknowledgement(data: string): boolean {
       record.output.startsWith("Successfully ") && record.output.length <= 1024 &&
       !!details && [details.diff, details.patch].some((v) => typeof v === "string" && v.length > 1024);
   };
-  try {
-    const value = JSON.parse(data);
+  const payload = typeof input === "string" ? analyzePayload(input) : input;
+  if (payload.contentType === "json") {
+    const value = payload.json;
     return Array.isArray(value) ? value.length > 0 && value.length <= 32 && value.every(isAck) : isAck(value);
-  } catch {
-    const parsed = fabricSections(data);
-    return !!parsed && /^(?:- )?ok: true\r?\n/.test(parsed.outline) &&
-      /^\s*output: ["']?Successfully /m.test(parsed.outline) &&
-      !/^\s*(?:- )?(?:ok: false|isError: true|error:)/m.test(parsed.outline) &&
-      parsed.sections.some((section) => /(?:^|\.)details\.(?:diff|patch)$/.test(section.name) && section.text.length > 1024);
   }
+  const parsed = payload.fabric;
+  return !!parsed && /^(?:- )?ok: true\r?\n/.test(parsed.outline) &&
+    /^\s*output: ["']?Successfully /m.test(parsed.outline) &&
+    !/^\s*(?:- )?(?:ok: false|isError: true|error:)/m.test(parsed.outline) &&
+    parsed.sections.some((section) => /(?:^|\.)details\.(?:diff|patch)$/.test(section.name) && section.text.length > 1024);
 }
 
 /**
@@ -438,32 +513,26 @@ export function isVerboseEditAcknowledgement(data: string): boolean {
  * range read that starts after it instead of re-reading it.
  */
 export function buildPreview(
-  data: string,
+  input: string | AnalyzedPayload,
   maxBytes = 2048,
-  contentType: PreviewContentType = inferContentType(data),
+  contentType?: PreviewContentType,
 ): Preview {
   const limit = Math.max(256, Math.floor(maxBytes));
-  const trimmed = data.trim();
-  const wantsJson = contentType === "json" || (contentType === "unknown" && inferContentType(trimmed) === "json");
-  if (wantsJson) {
-    try {
-      return { text: fitUtf8(jsonStructuralPreview(JSON.parse(trimmed)), limit) };
-    } catch {
-      // A stale content-type marker should not make the handle unreadable.
-    }
+  const payload = typeof input === "string" ? analyzePayload(input, contentType) : input;
+  if (payload.contentType === "json") {
+    return { text: fitUtf8(jsonStructuralPreview(payload.json), limit) };
   }
-
+  const { data, fabric } = payload;
   const totalBytes = Buffer.byteLength(data, "utf8");
   if (totalBytes <= limit) return { text: data };
-  const sections = fabricSectionPreview(data, limit);
-  if (sections) return { text: sections };
-  return outlinePreview(data, limit, contentType, totalBytes) ?? headTailPreview(data, limit, contentType, totalBytes);
+  if (fabric) return { text: fabricSectionPreview(fabric, limit) };
+  return outlinePreview(data, limit, payload.contentType, totalBytes) ?? headTailPreview(data, limit, payload.contentType, totalBytes);
 }
 
 export function structuralPreview(
   data: string,
   maxBytes = 2048,
-  contentType: PreviewContentType = inferContentType(data),
+  contentType?: PreviewContentType,
 ): string {
   return buildPreview(data, maxBytes, contentType).text;
 }

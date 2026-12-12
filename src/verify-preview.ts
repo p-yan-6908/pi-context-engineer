@@ -46,6 +46,9 @@ const schemaFirst = JSON.stringify({ schema: { properties: Object.fromEntries(Ar
 check("complex first object does not starve result metadata", structuralPreview(schemaFirst).includes("$.result.ok: false") && structuralPreview(schemaFirst).includes("$.result.exitCode: 3"));
 const mixedArray = JSON.stringify([Array.from({ length: 1000 }, () => "schema"), { ok: true, path: "fixture.ts" }, huge]);
 check("Promise.all array retains independently useful small item", structuralPreview(mixedArray).includes("$[1].ok: true") && structuralPreview(mixedArray).includes("fixture.ts"));
+const wide = { ...Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`blob${i}`, "x".repeat(300)])), ok: true, count: 8 };
+const widePreview = structuralPreview(JSON.stringify(wide));
+check("wide JSON prioritizes late short fields in stable order", widePreview.includes("$.ok: true\n- $.count: 8") && widePreview.includes("462 more fields"));
 const yamlPreview = structuralPreview(mixedYaml);
 check("sectioned YAML keeps the small section after the huge one", yamlPreview.includes("Blender 5.2") && yamlPreview.includes("/project/library.blend"));
 check("sectioned YAML retains counters and source line numbers", yamlPreview.includes("3:   ok: true") && yamlPreview.includes("4:   count: 4"));
@@ -90,6 +93,12 @@ check("outline offsets point at their headers", [...dumpPreview.text.matchAll(/^
   .every(([, label, offset]) => Buffer.from(dump).subarray(Number(offset)).toString("utf8").startsWith(label)));
 check("outline shows first lines of every part", dumpPreview.text.includes("export const value5 = 5;"));
 check("outline readFrom resumes after the shown lines of the first part", (dumpPreview.readFrom ?? 0) > 30 && Buffer.from(dump)[dumpPreview.readFrom! - 1] === 0x0a);
+check("outline folds repeated sampled rows without dropping labels", dumpPreview.text.includes("[repeated ") && Buffer.byteLength(dumpPreview.text) < 1024);
+const many = Array.from({ length: 4000 }, (_, i) => `## 段${i}\r\ndetail ${i}\r\n`).join("");
+const outline = buildPreview(many, 1024).text;
+const hidden = /([0-9]+) more parts, the next at offset ([0-9]+)/.exec(outline);
+check("large outlines fit and point to the first hidden UTF-8 heading", Buffer.byteLength(outline) <= 1024 && !!hidden &&
+  Buffer.from(many).subarray(Number(hidden[2])).toString().startsWith(`## 段${4000 - Number(hidden[1])}\r\n`));
 const grepOutput = Array.from({ length: 150 }, (_, i) => `src/module${Math.floor(i / 30)}.ts:${i + 1}:  const hit${i} = find("needle");`).join("\n");
 const grepPreview = buildPreview(grepOutput, 2048).text;
 check("grep output is outlined by file", Array.from({ length: 5 }, (_, i) => `src/module${i}.ts  [offset `).every((label) => grepPreview.includes(label)));
@@ -107,6 +116,23 @@ const headEnd = logPreview.readFrom ?? -1;
 check("head/tail preview states its byte ranges", logPreview.text.startsWith(`Text preview, bytes 0-${headEnd} and `) && logPreview.text.includes(`... [bytes ${headEnd}-`));
 check("head/tail preview cuts at line ends", logText[headEnd - 1] === "\n" && logPreview.text.includes(logText.slice(0, headEnd)));
 check("head/tail preview keeps the end of the payload", logPreview.text.endsWith("FAILED: 3 tests"));
+
+const retry = "waiting 📚 for retry\r\n";
+const retries = retry.repeat(3000) + "FAILED: retry limit";
+const folded = buildPreview(retries, 2048);
+const sampled = folded.readFrom! / Buffer.byteLength(retry);
+check("repeated log previews count sampled lines and preserve original CRLF offsets", Number.isInteger(sampled) &&
+  folded.text.includes(`waiting 📚 for retry [repeated ${sampled}×]\r\n`) && folded.text.endsWith("FAILED: retry limit") && Buffer.byteLength(folded.text) < 400);
+const clipped = Array.from({ length: 6 }, (_, i) => `${"a".repeat(180)}${i}`).join("\n");
+const sectioned = `log: "<multi-line string, see section: log>"\n\n--- log (${clipped.length} chars) ---\n${clipped}`;
+check("different long section lines with identical clipped prefixes are not folded", !buildPreview(sectioned, 1024).text.includes("[repeated "));
+for (const budget of [256, 257, 510, 511, 1024]) {
+  const edge = buildPreview(huge, budget);
+  const ranges = /bytes 0-(\d+) and (\d+)-/.exec(edge.text)!;
+  const payload = Buffer.from(huge);
+  check(`multibyte head/tail ranges are exact at ${budget} bytes`, Number(ranges[1]) === edge.readFrom &&
+    edge.text.includes(payload.subarray(0, edge.readFrom).toString()) && edge.text.endsWith(payload.subarray(Number(ranges[2])).toString()) && !edge.text.includes("�"));
+}
 
 // Sectioned results show section heads, not pointer lines.
 check("sectioned preview drops pointer lines", !yamlPreview.includes("see section:") && !structuralPreview(editYaml).includes("see section:"));

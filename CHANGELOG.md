@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1
+
+- Shorten tool descriptions, the Context Engineer skill, and offload notices. Preview samples fold consecutive identical lines into a repeat count without changing the stored text or its byte offsets.
+- Reuse JSON and Fabric section analysis, skip rendering previews for repeated handles, and avoid quadratic work when fitting outlines with thousands of headings. Wide JSON objects still prioritize short, actionable fields.
+- Fit capped `ctx_read` pages by measuring only newly considered UTF-8 bytes, including JSON escaping. Stored summaries now use a single bounded read. Read budgets, paging and offload thresholds are unchanged.
+
 ## 0.10.0
 
 Based on 62 recorded Pi sessions with Context Engineer active (12,476 model requests, 1.28 billion input tokens). Tool results make up about half of that input. An inline result is sent again with about 85 later requests before compaction, and each request carries about 103,000 tokens of context, so a needless request costs about as much as keeping 5 KB of result through those 85 requests.

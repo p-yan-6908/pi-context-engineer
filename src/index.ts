@@ -14,7 +14,7 @@ import { resolve } from "node:path";
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
 import { ContextStore, DEFAULT_CONTEXT_STORE_TTL_MS, MAX_CONTEXT_STORE_BYTES, redactSecrets } from "./store.js";
-import { buildPreview, compactErrorOutput, fabricSectionNames, isVerboseEditAcknowledgement, type PreviewContentType } from "./preview.js";
+import { analyzePayload, buildPreview, compactErrorOutput, isVerboseEditAcknowledgement, type AnalyzedPayload } from "./preview.js";
 import { ceTools, isErrorResult, NESTED_READ_BUDGET_BYTES, type ToolContext } from "./tools.js";
 import {
   enableFabricContextReadForChild,
@@ -196,7 +196,7 @@ function readHeader(read: Record<string, unknown>): string {
 /** The selection alone, without the paging note a ranged read appends for the model. */
 function selectedText(read: Record<string, unknown>): string {
   const content = String(read.content ?? "");
-  return typeof read.offset === "number" && typeof read.bytesRead === "number"
+  return read.truncated && typeof read.offset === "number" && typeof read.bytesRead === "number"
     ? Buffer.from(content, "utf8").subarray(0, read.bytesRead).toString("utf8")
     : content;
 }
@@ -230,30 +230,27 @@ type IncompleteOutputKind = false | "fabric" | "spilled";
 function formatHandleText(
   id: string,
   bytes: number,
-  estimatedTokens: number,
-  text: string,
+  payload: AnalyzedPayload,
   previewBytes: number,
   surface: ReadSurface = "model",
-  contentType: PreviewContentType = "unknown",
   readsHandles: false | { keepInlineTokens?: number; keepInlineCodemodeTokens?: number } = false,
   repeated = false,
   incompleteOutput: IncompleteOutputKind = false,
 ): string {
-  const preview = buildPreview(text, previewBytes);
-  const redactedPreview = redactSecrets(preview.text);
+  // Repeated handles need a working recipe, not another outline or redaction pass.
+  const preview = repeated ? undefined : buildPreview(payload, previewBytes);
   const tool = readToolForSurface(surface);
-  const sections = fabricSectionNames(text);
-  let args = `offset: ${repeated ? 0 : preview.readFrom ?? 0}, length: 4096`;
-  if (sections?.length) args = `section: ${JSON.stringify(sections[0])}`;
-  else if (contentType === "json") {
-    let path = "$";
-    try {
-      const value = JSON.parse(text);
-      path = text.startsWith('{"textBlocks":') ? "$.textBlocks[0].text" : Array.isArray(value)
-        ? value.length ? "$[0]" : "$" : value && typeof value === "object" && Object.keys(value).length
-          ? `$[${JSON.stringify(Object.keys(value)[0])}]` : "$";
-    } catch { /* retain the valid root path */ }
+  let args = `offset: ${preview?.readFrom ?? 0}, length: 4096`;
+  if (payload.contentType === "json") {
+    const value = payload.json;
+    const firstKey = value && typeof value === "object" && !Array.isArray(value) ? Object.keys(value)[0] : undefined;
+    const blocks = firstKey === "textBlocks" ? asRecord(value)?.textBlocks : undefined;
+    const path = Array.isArray(blocks) && typeof asRecord(blocks[0])?.text === "string" ? "$.textBlocks[0].text"
+      : Array.isArray(value) && value.length ? "$[0]"
+      : firstKey !== undefined ? `$[${JSON.stringify(firstKey)}]` : "$";
     args = `jsonPath: ${JSON.stringify(path)}`;
+  } else if (payload.fabric) {
+    args = `section: ${JSON.stringify(payload.fabric.sections[0].name)}`;
   }
   const call = `${tool}({ id: ${JSON.stringify(id)}, ${args} })`;
   const readLine = surface === "fabric" ? `(await ${call}).text` : surface === "codemode" ? `await ${call}` : call;
@@ -269,10 +266,10 @@ function formatHandleText(
         ? `, or start the script with // @options: {"max_output_tokens": ${readsHandles.keepInlineCodemodeTokens}} to keep a result this size inline`
         : ""
     : "";
-  return `[offloaded to handle "${id}" — ${bytes} bytes (~${estimatedTokens} tokens)${status}.]\n` +
+  return `[offloaded to handle "${id}" — ${bytes} bytes${status}.]\n` +
     `Read: ${readLine}\n` +
     (readsHandles ? `This program read stored handles: filter inside the program and return only the selection or a digest${inlineBudgetHint}.\n` : "") +
-    (repeated ? "" : `Preview (up to ${previewBytes} bytes):\n${redactedPreview}`);
+    (preview ? `Preview:\n${redactSecrets(preview.text)}` : "");
 }
 
 // ---- Extension setup ----
@@ -460,7 +457,6 @@ export default function contextEngineer(pi: ExtensionAPI): void {
       item.type === "text" ? [{ index, text: item.text }] : []);
     if (textBlocks.length === 0) return undefined;
     const textBytes = textBlocks.reduce((bytes, block) => bytes + Buffer.byteLength(block.text, "utf8"), 0);
-    const diagnosticText = textBlocks.map((block) => block.text).join("\n");
     const existingDetails = asRecord(event.details) ?? {};
     const input = (event.input ?? {}) as Record<string, unknown>;
     const threshold = effectiveOffloadThreshold(cfg);
@@ -488,8 +484,16 @@ export default function contextEngineer(pi: ExtensionAPI): void {
     const hasSpilledNotice = textBlocks.some((block) => hasPiSpilledOutputNotice(event.toolName, block.text, existingDetails));
     const withinCallBudget = callBudget !== undefined && textBytes <= callBudget * 4 &&
       !textBlocks.some((block) => hasFabricFullOutputNotice(block.text)) && !hasSpilledNotice;
-    const compactEditAck = cfg.compactEditResults !== false && textBytes >= 2048 &&
-      textBlocks.some((block) => isVerboseEditAcknowledgement(block.text));
+    let inspectedBlock: AnalyzedPayload | undefined;
+    const compactEditAck = !event.isError && !alreadyOffloaded && event.toolName !== "ctx_read" &&
+      !(withinCallBudget && !overTurnBudget && textBytes >= threshold) &&
+      cfg.compactEditResults !== false && textBytes >= 2048 && textBlocks.some(({ text }) => {
+        // JSON can spell any character of the success prefix as a Unicode escape.
+        if (!text.includes("Successfully ") && !text.includes("\\u")) return false;
+        const inspected = analyzePayload(text);
+        if (textBlocks.length === 1) inspectedBlock = inspected;
+        return isVerboseEditAcknowledgement(inspected);
+      });
 
     if (event.isError ? textBytes < errorThreshold && !overTurnBudget :
       alreadyOffloaded || event.toolName === "ctx_read" || (withinCallBudget && !overTurnBudget) ||
@@ -527,6 +531,8 @@ export default function contextEngineer(pi: ExtensionAPI): void {
     const incompletePiSpilledOutput = hasSpilledNotice && piSpilledFullOutput === undefined;
     const incompleteOutput: IncompleteOutputKind = incompleteFabricOutput ? "fabric" : incompletePiSpilledOutput ? "spilled" : false;
     const payload = fabricFullOutput ?? piSpilledFullOutput ?? (textBlocks.length === 1 ? textBlocks[0].text : JSON.stringify({ textBlocks }));
+    // A spill file or multi-block envelope may differ from the inspected visible text.
+    const inspected = inspectedBlock?.data === payload ? inspectedBlock : analyzePayload(payload);
     const key = `${event.toolName}-${inputHint(input)}`.replace(/[^a-z0-9-]/gi, "-").slice(0, 48);
     // Preserve media positions and a bounded allowance of short independent
     // text notes. The handle retains ALL original text blocks with indices.
@@ -568,14 +574,16 @@ export default function contextEngineer(pi: ExtensionAPI): void {
             ? `Only truncated output was stored; full output file unavailable or rejected. Read stored fragment: ${readRecipe(candidate.id, surface)}`
             : `Full original ${textBlocks.length === 1 ? "text" : "text blocks (with original indices)"}: ${readRecipe(candidate.id, surface)}`;
         if (event.isError) {
+          const diagnosticText = textBlocks.map((block) => block.text).join("\n");
           const room = errorBudget - Buffer.byteLength(recovery, "utf8") - 1;
           replacement = `${room > 0 ? compactErrorOutput(redactSecrets(diagnosticText), room) + "\n" : ""}${recovery}`;
         } else {
-          replacement = formatHandleText(candidate.id, candidate.bytes, candidate.estimatedTokens, payload, previewBytes, surface, candidate.contentType, handleReads, seenNotices.has(noticeKey(ctx.cwd, candidate.id)), incompleteOutput);
+          replacement = formatHandleText(candidate.id, candidate.bytes, inspected, previewBytes, surface,
+            handleReads, seenNotices.has(noticeKey(ctx.cwd, candidate.id)), incompleteOutput);
         }
         visibleBytes = Buffer.byteLength(replacement, "utf8") + keptBytes;
         return textBytes - visibleBytes >= boundedNumber(cfg.minimumSavingsBytes, 256, 1);
-      }, { skipPreview: true });
+      }, { skipPreview: true, contentType: inspected.contentType });
     } catch (err) {
       // Storage failure must not hide results of an already executed action.
       telemetry.recordStorageFailure(ctx.cwd, event.toolName, err);
@@ -646,13 +654,13 @@ export default function contextEngineer(pi: ExtensionAPI): void {
     executionMode: "parallel" | "sequential";
   }> = {
     ctx_read: {
-      promptSnippet: "Read byte ranges, matching lines, Fabric sections, or JSON paths from an offloaded context handle",
-      promptGuidelines: ["When a tool result is offloaded to a handle, read slices from it with ctx_read instead of re-running the original call."],
+      promptSnippet: "Read a handle by range, query, section or JSON path",
+      promptGuidelines: ["Use ctx_read for offloaded results instead of re-running the call."],
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       executionMode: "parallel",
     },
     ctx_summarize: {
-      promptSnippet: "Deterministically summarize a stored handle or inline text (structural or code mode)",
+      promptSnippet: "Summarize text or a handle locally",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       executionMode: "parallel",
     },
@@ -709,17 +717,18 @@ export default function contextEngineer(pi: ExtensionAPI): void {
           const serialized = read
             ? bareProgramRead ? selectedText(read) : `${readHeader(read)}\n${String(read.content)}`
             : typeof result === "string" ? result : JSON.stringify(result, null, 2);
+          const visibleBytes = Buffer.byteLength(serialized, "utf8");
           const sourceTokens = [resultRecord?.originalTokens, resultRecord?.totalTokens, resultRecord?.resultTokens]
             .find((value): value is number => typeof value === "number" && Number.isFinite(value));
           telemetry.record(execCtx.cwd, {
             strategy: strategyForTool(def.name),
             tool: def.name,
-            sourceTokens: sourceTokens ?? Math.ceil(Buffer.byteLength(serialized, "utf8") / 4),
-            visibleBytes: Buffer.byteLength(serialized, "utf8"),
+            sourceTokens: sourceTokens ?? Math.ceil(visibleBytes / 4),
+            visibleBytes,
             // An explicit read/summary is not a second prevention of the source
             // already offloaded. Nested helper results are not Main exposure.
             mainTokensPrevented: 0,
-            mainTokensInjected: nested ? 0 : Math.ceil(Buffer.byteLength(serialized, "utf8") / 4),
+            mainTokensInjected: nested ? 0 : Math.ceil(visibleBytes / 4),
             note: nested ? "internal CE helper result" : "CE helper result",
             ...(typeof (params as { id?: unknown }).id === "string" ? { handle: (params as { id: string }).id } : {}),
             ...(read ? { read: readRecord(read) } : {}),
@@ -758,16 +767,13 @@ export default function contextEngineer(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "ctx_offload",
     label: "ctx_offload",
-    description:
-      "Offload a large result to disk storage and return a compact handle + preview. " +
-      "Signature: { key, source, data } — data accepts text/content aliases, source defaults to 'manual'. " +
-      "The data stays out of context. Use ctx_read to inspect slices later.",
-    promptSnippet: "Store a large text payload on disk and return a compact handle and preview",
+    description: "Store data locally. Returns a preview and handle for ctx_read.",
+    promptSnippet: "Store text for later reads",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     parameters: Type.Object({
-      key: Type.String({ description: "Human-readable label for the data." }),
-      source: Type.Optional(Type.String({ description: "What produced this data (e.g. 'grep', 'read', 'bash'). Default: 'manual'." })),
-      data: Type.Optional(Type.String({ description: "The full payload to offload." })),
+      key: Type.String({ description: "Payload label." }),
+      source: Type.Optional(Type.String({ description: "Producer, default 'manual'." })),
+      data: Type.Optional(Type.String({ description: "Full text to store." })),
       text: Type.Optional(Type.String({ description: "Alias for data." })),
       content: Type.Optional(Type.String({ description: "Alias for data." })),
     }),
@@ -778,13 +784,14 @@ export default function contextEngineer(pi: ExtensionAPI): void {
       }
       const cfg = configFor(execCtx.cwd);
       const store = storeFor(execCtx.cwd, cfg);
+      const inspected = analyzePayload(payload);
       let result: ReturnType<ContextStore["write"]>;
       try {
         result = store.write(
           params.key as string,
           ((params.source as string) ?? "manual"),
           payload,
-          { skipPreview: true },
+          { skipPreview: true, contentType: inspected.contentType },
         );
       } catch (err) {
         telemetry.recordStorageFailure(execCtx.cwd, "ctx_offload", err);
@@ -794,9 +801,9 @@ export default function contextEngineer(pi: ExtensionAPI): void {
       const surface: ReadSurface = nested
         ? (fabricExecutions.rootToolName(_id) === "codemode" ? "codemode" : "fabric")
         : "model";
-      const visibleText = formatHandleText(result.id, result.bytes, result.estimatedTokens, payload,
+      const visibleText = formatHandleText(result.id, result.bytes, inspected,
         boundedNumber(cfg.offloadPreviewBytes, PREVIEW_BYTES, 256, 4096),
-        surface, result.contentType, false,
+        surface, false,
         seenNotices.has(noticeKey(execCtx.cwd, result.id)));
       if (!nested) rememberNotice(execCtx.cwd, result.id);
       const visibleBytes = Buffer.byteLength(visibleText, "utf8");

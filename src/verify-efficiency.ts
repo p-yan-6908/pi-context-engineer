@@ -334,6 +334,51 @@ async function nativeChecks(): Promise<void> {
   } finally { session?.dispose(); runtime.unregisterProvider(providerId); }
 }
 
+async function previewAndReadChecks(): Promise<void> {
+  const h = harness();
+  const store = new ContextStore(h.cwd);
+  const body = '📚\t"quoted"\r\n\\\u0000工具'.repeat(1200);
+  const section = `log: "<multi-line string, see section: log>"\n\n--- log (${body.length} chars) ---\n${body}`;
+  const json = JSON.stringify({ lines: body });
+  for (const [data, recipe] of [
+    [section, 'section: "log"'],
+    [json, 'jsonPath: "$[\\"lines\\"]"'],
+    [JSON.stringify({ textBlocks: body }), 'jsonPath: "$[\\"textBlocks\\"]"'],
+  ]) {
+    const first = await h.boundary(data, "original");
+    const repeat = await h.boundary(data, "repeat");
+    assert(text(first).includes("Preview:") && text(first).includes(recipe));
+    assert(!text(repeat).includes("Preview") && text(repeat).includes(recipe));
+    assert.equal(repeat.details.ce_handle, first.details.ce_handle);
+    assert.equal(store.read(first.details.ce_handle, { length: bytes(data) }).content, data);
+  }
+  const escaped = JSON.stringify({ ok: true, output: "Successfully patched file", details: { diff: "+new\n".repeat(500) } })
+    .replace("Successfully", "\\u0053uccessfully");
+  assert((await h.boundary(escaped, "edit"))?.details.ce_compacted_edit_ack);
+
+  const read = ceToolMap.get("ctx_read")!;
+  const handle = store.write("json", "fixture", json);
+  const selected: any = await read.handler({ id: handle.id, jsonPath: "$.lines" }, { store, workspaceRoot: h.cwd, maxReturnBytes: 3072 });
+  assert(selected.ok && selected.truncated && bytes(JSON.stringify(selected)) <= 2048);
+  assert.equal(selected.bytesRead, bytes(selected.content));
+  assert(JSON.stringify(body).startsWith(selected.content.split("\n... [")[0]));
+  for (const useSection of [false, true]) {
+    const { id } = store.write("escaped", "fixture", useSection ? section : body);
+    let offset = 0, rebuilt = "";
+    for (;;) {
+      const page: any = await read.handler({ id, offset, ...(useSection ? { section: "log" } : {}) },
+        { store, workspaceRoot: h.cwd, maxReturnBytes: 3072 });
+      assert(page.ok && bytes(JSON.stringify(page)) <= 2048 && page.offset === offset);
+      rebuilt += Buffer.from(page.content).subarray(0, page.bytesRead).toString();
+      if (!page.truncated) break;
+      assert(page.nextOffset > offset && page.nextOffset === offset + page.bytesRead && page.nextOffset <= bytes(body));
+      offset = page.nextOffset;
+    }
+    assert.equal(rebuilt, body);
+  }
+  console.log("[ok] repeat notices retain targeted reads; escaped UTF-8 ranges and sections page losslessly within serialized budgets");
+}
+
 async function pagedProgramReadChecks(): Promise<void> {
   const h = harness();
   const payload = "normal 😀\n".repeat(60_000) + "ERROR:first\n" + "x".repeat(525_000) + "\nERROR:tail 😀\n";
@@ -413,6 +458,7 @@ function projectionAndBenchmarkChecks(): void {
 }
 
 try {
-  await queryChecks(); await boundaryChecks(); await callBudgetChecks(); await nativeChecks(); await pagedProgramReadChecks(); projectionAndBenchmarkChecks();
+  await queryChecks(); await boundaryChecks(); await callBudgetChecks(); await nativeChecks();
+  await previewAndReadChecks(); await pagedProgramReadChecks(); projectionAndBenchmarkChecks();
   console.log("Efficiency regressions passed");
 } finally { for (const cwd of roots) rmSync(cwd, { recursive: true, force: true }); }

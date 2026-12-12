@@ -71,26 +71,25 @@ export interface ToolDef {
 const ctxRead: ToolDef = {
   name: "ctx_read",
   description:
-    "Read part of a previously offloaded tool result by its handle; cheaper than re-running the call that produced it. " +
-    "Use offset/length for a byte range, query for matching lines, section for a named part of a Fabric sectioned result, or jsonPath for JSON payloads only. " +
-    "At the model boundary a result stays under the offload threshold. Inside fabric_exec a read returns up to 512 KB, with the selected text in .text and metadata in .details.result, to filter in code.",
+    "Read a handle by jsonPath, section, query or byte range (in priority order). " +
+    "In fabric_exec filter .text in code; .details.result has paging metadata. Up to 512 KB per program read.",
   inputSchema: {
     type: "object",
     properties: {
-      id: { type: "string", description: "The handle returned when the data was offloaded." },
-      offset: { type: "integer", description: "0-based byte offset for ranged read. Defaults to 0." },
-      length: { type: "integer", description: "Bytes to read. Defaults to the most one result allows. Ranged results include a copyable nextOffset when more remains." },
+      id: { type: "string", description: "Offload handle." },
+      offset: { type: "integer", description: "Byte offset, default 0." },
+      length: { type: "integer", description: "Bytes, default page limit. Resume at nextOffset." },
       query: {
         anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
-        description: "Literal text to find per line, or an array of terms to match lines containing any of them. Overrides offset/length.",
+        description: "Match lines containing any term. Literal, case-sensitive by default.",
       },
-      regex: { type: "boolean", description: "Treat each query term as a JavaScript RegExp matched per line. Default false (literal)." },
-      ignoreCase: { type: "boolean", description: "Case-insensitive query matching. Default false (case-sensitive)." },
-      jsonPath: { type: "string", description: "Dot/bracket JSON path for a stored JSON payload, e.g. $.results[0].name; no wildcards or slices. Overrides section/query/offset/length." },
-      section: { type: "string", description: "Section name listed in a Fabric sectioned preview. Overrides query; offset/length page within the section." },
-      contextLines: { type: "integer", description: "Lines of context around each query match. Default 2; clamped to 0-50." },
-      maxMatches: { type: "integer", description: "Maximum matching lines per query page; totalMatches counts the scanned payload. Default 100; maximum 500." },
-      cursor: { type: "string", description: "Query continuation from nextCursor. Keep the same id, query, regex, ignoreCase and contextLines; page size may change." },
+      regex: { type: "boolean", description: "JS regex per term; scans first 512 KB only." },
+      ignoreCase: { type: "boolean", description: "Case-insensitive query." },
+      jsonPath: { type: "string", description: "JSON only, e.g. $.results[0].name. No wildcards or slices." },
+      section: { type: "string", description: "Fabric section name from preview; offsets are section-relative." },
+      contextLines: { type: "integer", description: "Lines around each match (0–50, default 2)." },
+      maxMatches: { type: "integer", description: "Matches per page (default 100, max 500). totalMatches covers the scan." },
+      cursor: { type: "string", description: "Reuse nextCursor with the same id, query, regex, ignoreCase and contextLines." },
     },
     required: ["id"],
   },
@@ -213,65 +212,63 @@ function capContent<T extends {
   } as T;
   const serializedBytes = (value: unknown): number =>
     Buffer.byteLength(JSON.stringify(value), "utf8");
-  if (serializedBytes(normalized) <= budget) return normalized;
+  if (result.content.length <= budget && serializedBytes(normalized) <= budget) return normalized;
 
-  const source = Buffer.from(result.content, "utf8");
+  // No prefix longer than the budget can fit. Keep a spare UTF-16 unit for a
+  // possible surrogate pair and exclude the store's paging note from ranges.
+  const source = Buffer.from(result.content.slice(0, budget + 1), "utf8");
   const isRange = typeof result.offset === "number";
-  // Ranged content starts with the payload and may end with the store's paging
-  // note. Search results use the entire formatted content as their source.
-  const sourceBytes = isRange ? Math.min(result.bytesRead, source.length) : source.length;
-  const staticNote = `\n... [ctx_read output capped to stay out of the offload path — ${hint}]`;
-
-  const candidate = (bytes: number): T => {
-    const prefix = utf8SafePrefix(source.toString("utf8"), bytes);
-    const visibleBytes = Buffer.byteLength(prefix, "utf8");
-    const nextOffset = isRange ? (result.offset ?? 0) + visibleBytes : undefined;
-    const capNote = isRange
+  const candidate = (bytes: number, prefix = ""): T => {
+    const nextOffset = isRange ? (result.offset ?? 0) + bytes : undefined;
+    const note = isRange
       ? `\n... [ctx_read output capped to stay out of the offload path — use ctx_read with ${result.section !== undefined ? "section and " : ""}offset=${nextOffset} to continue]`
-      : staticNote;
+      : `\n... [ctx_read output capped to stay out of the offload path — ${hint}]`;
     return {
       ...normalized,
-      content: prefix + capNote,
-      bytesRead: isRange ? visibleBytes : Buffer.byteLength(prefix + capNote, "utf8"),
+      content: prefix + note,
+      bytesRead: isRange ? bytes : bytes + Buffer.byteLength(note),
       ...(nextOffset !== undefined ? { nextOffset } : {}),
       truncated: true,
     };
   };
 
-  let low = 0;
-  let high = sourceBytes;
-  let best = candidate(0);
+  // JSON-escaped sizes add at code point boundaries. Measure only the new
+  // interval on each probe, not the entire accepted prefix. Serialize the
+  // envelope separately so offset digit changes are still charged exactly.
+  let low = 0, high = Math.min(budget, source.length, isRange ? result.bytesRead : Infinity);
+  let best = 0, encoded = 0;
   while (low <= high) {
     const middle = Math.floor((low + high) / 2);
-    const next = candidate(middle);
-    if (serializedBytes(next) <= budget) {
-      best = next;
+    let end = middle;
+    while (end > best && isContinuationByte(source[end])) end--;
+    const prefixBytes = encoded + serializedBytes(source.toString("utf8", best, end)) - 2; // exclude JSON quotes
+    if (prefixBytes + serializedBytes(candidate(end)) <= budget) {
+      best = end;
+      encoded = prefixBytes;
       low = middle + 1;
     } else {
       high = middle - 1;
     }
   }
-  return best;
+  return candidate(best, source.toString("utf8", 0, best));
 }
 
 // ---- ctx_summarize: compress data structurally ----
 
 const ctxSummarize: ToolDef = {
   name: "ctx_summarize",
-  description:
-    "Compress a stored payload or inline text into a small structured summary. " +
-    "Deterministic and free: extracts keys, counts, signatures, and first/last lines.",
+  description: "Summarize a handle or inline text without a model call.",
   inputSchema: {
     type: "object",
     properties: {
-      id: { type: "string", description: "Handle of a stored payload to summarize." },
-      text: { type: "string", description: "Inline text to summarize (used if no id)." },
+      id: { type: "string", description: "Handle; reads first 512 KB." },
+      text: { type: "string", description: "Inline input if no id." },
       mode: {
         type: "string",
         enum: ["structural", "code"],
-        description: "structural = general extraction. code = code-aware extraction. Default: structural.",
+        description: "JSON shape or head/tail (default); code extracts imports and signatures.",
       },
-      maxTokens: { type: "integer", description: "Target max tokens for the summary. Default 500." },
+      maxTokens: { type: "integer", description: "Target (64–4000, default 500)." },
     },
   },
   async handler(args, ctx) {
@@ -326,26 +323,16 @@ function isContinuationByte(value: number | undefined): boolean {
   return value !== undefined && (value & 0xc0) === 0x80;
 }
 
-/**
- * Bounded prefix read for summarization. Probes totalBytes with a
- * zero-length read, then reads at most capBytes and strips the store's paging
- * note via bytesRead so summaries never ingest an unbounded payload.
- */
+/** One bounded read supplies both the total size and the prefix, without its paging note. */
 function readStoredPrefix(
   store: ContextStore,
   id: string,
   capBytes: number
 ): { data: string; totalBytes: number; truncated: boolean; error?: string } {
-  const probe = store.read(id, { offset: 0, length: 0 });
-  if (!probe.ok) return { data: "", totalBytes: 0, truncated: false, error: probe.content };
-  const totalBytes = probe.totalBytes;
-  if (totalBytes === 0) return { data: "", totalBytes: 0, truncated: false };
-  const bounded = Math.max(1, Math.min(capBytes, totalBytes));
-  const result = store.read(id, { offset: 0, length: bounded });
-  if (!result.ok) return { data: "", totalBytes, truncated: false, error: result.content };
-  const payloadBytes = result.truncated ? result.bytesRead : Buffer.byteLength(result.content, "utf8");
-  const data = Buffer.from(result.content, "utf8").subarray(0, payloadBytes).toString("utf8");
-  return { data, totalBytes, truncated: result.truncated };
+  const result = store.read(id, { offset: 0, length: capBytes });
+  if (!result.ok) return { data: "", totalBytes: 0, truncated: false, error: result.content };
+  const data = result.truncated ? utf8SafePrefix(result.content, result.bytesRead) : result.content;
+  return { data, totalBytes: result.totalBytes, truncated: result.truncated };
 }
 
 // ---- Export all tools ----
@@ -366,7 +353,7 @@ function summarizeText(data: string, maxTokens = 500, mode: "structural" | "code
 }
 
 function utf8SafePrefix(text: string, maxBytes: number): string {
-  const buffer = Buffer.from(text, "utf8");
+  const buffer = Buffer.from(text.slice(0, maxBytes + 1), "utf8");
   let end = Math.max(0, Math.min(buffer.length, Math.floor(maxBytes)));
   while (end > 0 && isContinuationByte(buffer[end])) end--;
   return buffer.subarray(0, end).toString("utf8");
